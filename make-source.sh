@@ -15,7 +15,7 @@ SOURCE_ONLY=0
 if [ "${1:-}" = "-S" ]; then SOURCE_ONLY=1; shift; fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-HG_REPO="${1:-$HOME/Development/cocon}"
+HG_REPO="${1:-$(cd "$(dirname "$0")/../upstream/cocon" && pwd)}"
 HG="$(command -v hg || echo "$HOME/.local/bin/hg")"
 OUT="$HERE/dist"
 

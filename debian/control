@@ -1,7 +1,7 @@
 Source: cocon
 Section: x11
 Priority: optional
-Maintainer: Niyas C <2451833+niyasc@users.noreply.github.com>
+Maintainer: Niyas C <contact.opensourcefeed@gmail.com>
 Build-Depends: debhelper-compat (= 13),
                pkgconf,
                gettext,

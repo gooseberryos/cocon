@@ -14,7 +14,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SRC_IN="${1:-$HOME/Development/cocon}"
+SRC_IN="${1:-$(cd "$(dirname "$0")/../upstream/cocon" && pwd)}"
 DEB_REV="${DEB_REV:-1}"
 : "${MAINTAINER:?Set MAINTAINER=\"Your Name <you@example.org>\"}"
 

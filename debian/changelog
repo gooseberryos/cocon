@@ -4,7 +4,7 @@ cocon (0~hg20261205.r232-4) unstable; urgency=medium
     which needs the gvfs trash backend; without it the Trash view showed
     "Operation not supported" on a minimal system.
 
- -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 12:40:00 +0530
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 12:40:00 +0530
 
 cocon (0~hg20261205.r232-3) unstable; urgency=medium
 
@@ -20,7 +20,7 @@ cocon (0~hg20261205.r232-3) unstable; urgency=medium
     (x-terminal-emulator) because GNOME Terminal is hidden outside GNOME.
     The browser is the default one, else the first one installed.
 
- -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 09:32:13 +0530
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 09:32:13 +0530
 
 cocon (0~hg20261205.r232-2) unstable; urgency=medium
 
@@ -35,7 +35,7 @@ cocon (0~hg20261205.r232-2) unstable; urgency=medium
   * d/rules: pass CFLAGS through the environment so the pkg-config
     flags of the upstream Makefiles are kept.
 
- -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 09:10:19 +0530
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 09:10:19 +0530
 
 cocon (0~hg20261205.r232-1) unstable; urgency=medium
 
@@ -44,4 +44,4 @@ cocon (0~hg20261205.r232-1) unstable; urgency=medium
   * d/patches: scope Cocon-only desktop entries to the Cocon session.
   * Not shipped: cocon-dm, cocon-su, cocon-lock.
 
- -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 08:40:00 +0530
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 08:40:00 +0530
