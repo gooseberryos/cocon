@@ -6,3 +6,5 @@
 0006-su-sudo-backend.patch
 0007-dm-pam-logind.patch
 0008-dock-left-position.patch
+0014-session-compositor.patch
+0015-flavor-themes.patch

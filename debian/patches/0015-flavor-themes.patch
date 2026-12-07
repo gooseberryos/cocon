@@ -1,0 +1,403 @@
+Description: Read the light and dark themes from a flavor's theme.conf
+ Dark mode (cocon-ctrl, Appearance in cocon-prefs) and the default
+ desktop of cocon-files use fixed SliTaz names: the SliTaz-Light and
+ SliTaz-Dark themes and icons, the SliTaz wallpapers and the orange
+ accent. A distribution that ships other themes cannot use dark mode.
+ .
+ Read them from [theme] in /etc/xdg/cocon/theme.conf: gtk-light,
+ gtk-dark, icons-light, icons-dark, wallpaper-light, wallpaper-dark,
+ background-light, background-dark, accent-light, accent-dark,
+ accent-shade-light, accent-shade-dark and accent-name. Each missing
+ key keeps the SliTaz value, so nothing changes without the file.
+ .
+ With the file, the Openbox theme name is replaced when it is the
+ flavor's light or dark theme (with or without an accent suffix), and
+ "default" accent removes the accent key instead of writing the
+ orange value.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -70,10 +70,47 @@
+ #ifndef CTRL_HELPER
+ #define CTRL_HELPER "/usr/libexec/cocon-ctrl-helper"
+ #endif
+-#define THEME_DARK "SliTaz-Dark"
+-#define THEME_LIGHT "SliTaz-Light"
+-#define ICONS_DARK "SliTaz-Dark-Icons"
+-#define ICONS_LIGHT "SliTaz-Light-Icons"
++/* A flavor (a distribution built on Cocon) names its light and dark
++ * themes, icons, default wallpapers and accent in [theme] of
++ * /etc/xdg/cocon/theme.conf; without the file, the SliTaz ones. */
++#define FLAVOR_THEME "/etc/xdg/cocon/theme.conf"
++static GKeyFile *g_flavor;
++
++static const char *flavor(const char *key, const char *def) {
++    if (!g_flavor) {
++        g_flavor = g_key_file_new();
++        g_key_file_load_from_file(g_flavor, FLAVOR_THEME, G_KEY_FILE_NONE, NULL);
++    }
++    char *v = g_key_file_get_string(g_flavor, "theme", key, NULL);
++    const char *r = v && *g_strstrip(v) ? g_intern_string(v) : def;
++    g_free(v);
++    return r;
++}
++
++static gboolean flavor_set(void) {
++    flavor("gtk-dark", NULL);
++    return g_key_file_has_group(g_flavor, "theme");
++}
++
++#define THEME_DARK flavor("gtk-dark", "SliTaz-Dark")
++#define THEME_LIGHT flavor("gtk-light", "SliTaz-Light")
++#define ICONS_DARK flavor("icons-dark", "SliTaz-Dark-Icons")
++#define ICONS_LIGHT flavor("icons-light", "SliTaz-Light-Icons")
++
++/* `name` is theme `base` or its accent copy <base>-<rrggbb> */
++static gboolean theme_is(const char *name, const char *base) {
++    size_t bl = strlen(base);
++    if (!name || strncmp(name, base, bl))
++        return FALSE;
++    if (!name[bl])
++        return TRUE;
++    if (name[bl] != '-' || strlen(name + bl + 1) != 6)
++        return FALSE;
++    for (int i = 1; i <= 6; i++)
++        if (!g_ascii_isxdigit(name[bl + i]))
++            return FALSE;
++    return TRUE;
++}
+ #define PANEL_W 384
+ #define POLL_S 2                /* stats refresh interval */
+ #define VOL_DEBOUNCE_MS 400
+@@ -1019,18 +1056,23 @@
+ #define DARK_BG      "#1c1e22"
+ #define DARK_FG      "#e6e8ed"
+ #define DARK_BASE    "#15171b"
+-#define DARK_DESK_BG "#0b0d10"
++#define DARK_DESK_BG flavor("background-dark", "#0b0d10")
++#define LIGHT_DESK_BG flavor("background-light", "#000000")
+ #define LIGHT_BG     "#f2f3f5"
+ #define LIGHT_FG     "#2b2f36"
+ #define LIGHT_BASE   "#ffffff"
+-#define WALL_DARK    "/usr/share/cocon/wallpapers/slitaz-dark.jpg"
+-#define WALL_LIGHT   "/usr/share/cocon/wallpapers/slitaz-light.jpg"
++#define WALL_DARK    flavor("wallpaper-dark", "/usr/share/cocon/wallpapers/slitaz-dark.jpg")
++#define WALL_LIGHT   flavor("wallpaper-light", "/usr/share/cocon/wallpapers/slitaz-light.jpg")
+ 
+ static gboolean theme_available(void) {
+-    char *u = home_path(".themes/" THEME_DARK);
++    char *t = g_build_filename(".themes", THEME_DARK, NULL);
++    char *u = home_path(t);
++    char *sys = g_build_filename("/usr/share/themes", THEME_DARK, NULL);
+     gboolean ok = g_file_test(u, G_FILE_TEST_IS_DIR)
+-        || g_file_test("/usr/share/themes/" THEME_DARK, G_FILE_TEST_IS_DIR);
++        || g_file_test(sys, G_FILE_TEST_IS_DIR);
++    g_free(sys);
+     g_free(u);
++    g_free(t);
+     return ok;
+ }
+ 
+@@ -1041,7 +1083,16 @@
+     gboolean dark = FALSE;
+     if (g_file_get_contents(ini, &c, &len, NULL) && c
+         && strstr(c, "gtk-theme-name=")) {
+-        dark = !!strstr(c, "gtk-theme-name=" THEME_DARK);
++        char *v = strstr(c, "gtk-theme-name=") + 15, *e = v + strcspn(v, "\r\n");
++        char *name = g_strndup(v, e - v);
++        g_strstrip(name);
++        size_t n = strlen(name);
++        if (n >= 2 && name[0] == '"' && name[n - 1] == '"') {
++            name[n - 1] = '\0';
++            memmove(name, name + 1, n - 1);
++        }
++        dark = theme_is(name, THEME_DARK);
++        g_free(name);
+     } else {
+         /* fresh account: no choice saved yet, ask GTK for the theme in
+          * use (lxsession xsettings or the system default) */
+@@ -1049,7 +1100,7 @@
+         char *name = NULL;
+         if (s)
+             g_object_get(s, "gtk-theme-name", &name, NULL);
+-        dark = name && g_str_has_prefix(name, THEME_DARK);
++        dark = theme_is(name, THEME_DARK);
+         g_free(name);
+     }
+     g_free(c);
+@@ -1111,7 +1162,7 @@
+     } else {
+         /* default: packaged image first, the user theme copy as a
+          * fallback for hand-installed themes */
+-        char *dark_wall = home_path(".themes/" THEME_DARK "/wallpaper/slitaz-dark.jpg");
++        char *dark_wall = home_path(".themes/SliTaz-Dark/wallpaper/slitaz-dark.jpg");
+         const char *wall = dark
+             ? (g_file_test(WALL_DARK, G_FILE_TEST_EXISTS) ? WALL_DARK : dark_wall)
+             : WALL_LIGHT;
+@@ -1119,7 +1170,7 @@
+             g_key_file_set_string(kf, "desktop", "wallpaper", wall);
+             g_key_file_set_string(kf, "desktop", "wallpaper-mode", "fill");
+             g_key_file_set_string(kf, "desktop", "background",
+-                dark ? DARK_DESK_BG : "#000000");
++                dark ? DARK_DESK_BG : LIGHT_DESK_BG);
+         }
+         g_free(dark_wall);
+     }
+@@ -1136,7 +1187,8 @@
+ /* ---------- Accent color ----------
+  * The SliTaz themes paint their accent with one value, ACCENT_DEF, and a
+  * darker shade, ACCENT_SHADE, and a lighter one, ACCENT_LIGHT (GTK2,
+- * GTK3 and Openbox alike). Another
++ * GTK3 and Openbox alike). A flavor's themes name theirs, per mode, in
++ * theme.conf (accent-light, accent-dark and their -shade). Another
+  * accent is a copy of the system theme in ~/.themes/<theme>-<rrggbb>
+  * with those values replaced: GTK2 only looks in ~/.themes, GTK3 and
+  * Openbox look there too. The new name is what makes running GTK apps
+@@ -1144,6 +1196,8 @@
+  * warning_color line keeps the orange: a warning stays a warning. */
+ #define ACCENT_DEF   "#fcaf3e"
+ #define ACCENT_SHADE "#e89a2d"
++#define ACCENT_OF(dark) flavor((dark) ? "accent-dark" : "accent-light", ACCENT_DEF)
++#define SHADE_OF(dark) flavor((dark) ? "accent-shade-dark" : "accent-shade-light", ACCENT_SHADE)
+ #define ACCENT_LIGHT "#ffc56a"      /* hover of a suggested button, dark theme */
+ #define SEL_FG       "#1a1c20"      /* text on the accent, dark */
+ 
+@@ -1164,7 +1218,8 @@
+         gboolean ok = strlen(a) == 7 && a[0] == '#';
+         for (int i = 1; ok && i < 7; i++)
+             ok = g_ascii_isxdigit(a[i]);
+-        if (!ok || !strcmp(a, ACCENT_DEF)) {
++        if (!ok || !g_ascii_strcasecmp(a, ACCENT_OF(FALSE))
++            || !g_ascii_strcasecmp(a, ACCENT_OF(TRUE))) {
+             g_free(a);
+             a = NULL;
+         }
+@@ -1172,13 +1227,17 @@
+     return a;
+ }
+ 
++/* NULL: back to the theme's own accent */
+ static void accent_save(const char *hex) {
+     char *path = home_path(CTRL_CONF);
+     char *dir = g_path_get_dirname(path);
+     g_mkdir_with_parents(dir, 0755);
+     GKeyFile *kf = g_key_file_new();
+     g_key_file_load_from_file(kf, path, G_KEY_FILE_KEEP_COMMENTS, NULL);
+-    g_key_file_set_string(kf, "theme", "accent", hex);
++    if (hex)
++        g_key_file_set_string(kf, "theme", "accent", hex);
++    else
++        g_key_file_remove_key(kf, "theme", "accent", NULL);
+     g_key_file_save_to_file(kf, path, NULL);
+     g_key_file_free(kf);
+     g_free(dir);
+@@ -1188,13 +1247,16 @@
+ /* The accent with its darker shade, the text color on it, and its ink:
+  * the accent drawn as text or glyph (Openbox menu title, button hover),
+  * half way to white on a dark theme when the accent is dark too. */
+-typedef struct { char acc[8], shade[8], light[8], fg[8], ink[8]; } Accent;
++typedef struct { char acc[8], shade[8], light[8], fg[8], ink[8];
++                 const char *def, *def_shade; } Accent;
+ 
+ static void accent_colors(const char *acc, gboolean dark, Accent *a) {
+     unsigned r, g, b;
+     sscanf(acc + 1, "%2x%2x%2x", &r, &g, &b);
+     unsigned luma = (r * 299 + g * 587 + b * 114) / 1000;
+     g_strlcpy(a->acc, acc, 8);
++    a->def = ACCENT_OF(dark);
++    a->def_shade = SHADE_OF(dark);
+     g_snprintf(a->shade, 8, "#%02x%02x%02x", r * 9 / 10, g * 9 / 10, b * 9 / 10);
+     g_snprintf(a->light, 8, "#%02x%02x%02x", r + (255 - r) / 4, g + (255 - g) / 4,
+                b + (255 - b) / 4);
+@@ -1221,12 +1283,12 @@
+     for (int i = 0; lines[i]; i++) {
+         char *l = g_strdup(lines[i]), *t;
+         if (strstr(l, "text.color:") || strstr(l, "image.color:")) {
+-            t = str_swap(l, ACCENT_DEF, a->ink); g_free(l); l = t;
+-            t = str_swap(l, ACCENT_SHADE, a->ink); g_free(l); l = t;
++            t = str_swap(l, a->def, a->ink); g_free(l); l = t;
++            t = str_swap(l, a->def_shade, a->ink); g_free(l); l = t;
+         }
+         if (!strstr(l, "warning_color")) {
+-            t = str_swap(l, ACCENT_DEF, a->acc); g_free(l); l = t;
+-            t = str_swap(l, ACCENT_SHADE, a->shade); g_free(l); l = t;
++            t = str_swap(l, a->def, a->acc); g_free(l); l = t;
++            t = str_swap(l, a->def_shade, a->shade); g_free(l); l = t;
+             t = str_swap(l, ACCENT_LIGHT, a->light); g_free(l); l = t;
+         }
+         if (strstr(l, "selected_fg_color") || strstr(l, "menu.items.active.text.color")) {
+@@ -1292,17 +1354,8 @@
+ 
+ /* <base>-<6 hex digits>: a theme of ours */
+ static gboolean accent_theme_dir(const char *n) {
+-    const char *base[] = { THEME_DARK "-", THEME_LIGHT "-" };
+-    for (int b = 0; b < 2; b++) {
+-        size_t bl = strlen(base[b]);
+-        if (strncmp(n, base[b], bl) || strlen(n + bl) != 6)
+-            continue;
+-        for (int i = 0; i < 6; i++)
+-            if (!g_ascii_isxdigit(n[bl + i]))
+-                return FALSE;
+-        return TRUE;
+-    }
+-    return FALSE;
++    return (theme_is(n, THEME_DARK) && strcmp(n, THEME_DARK))
++        || (theme_is(n, THEME_LIGHT) && strcmp(n, THEME_LIGHT));
+ }
+ 
+ /* The theme name for a mode with the accent of ctrl.conf: generates the
+@@ -1345,9 +1398,21 @@
+     char *c = NULL;
+     if (!g_file_get_contents(ob, &c, NULL, NULL))
+         return;
+-    GRegex *re = g_regex_new(dark
+-        ? "<name>SliTaz(-Dark|-Light)?(-[0-9a-fA-F]{6})?</name>"
+-        : "<name>SliTaz-(Dark|Light)(-[0-9a-fA-F]{6})?</name>", 0, 0, NULL);
++    GRegex *re;
++    if (flavor_set()) {
++        /* a flavor's own light and dark themes, accent suffix or not */
++        char *l = g_regex_escape_string(THEME_LIGHT, -1);
++        char *d = g_regex_escape_string(THEME_DARK, -1);
++        char *pat = g_strdup_printf("<name>(%s|%s)(-[0-9a-fA-F]{6})?</name>", l, d);
++        re = g_regex_new(pat, 0, 0, NULL);
++        g_free(pat);
++        g_free(d);
++        g_free(l);
++    } else {
++        re = g_regex_new(dark
++            ? "<name>SliTaz(-Dark|-Light)?(-[0-9a-fA-F]{6})?</name>"
++            : "<name>SliTaz-(Dark|Light)(-[0-9a-fA-F]{6})?</name>", 0, 0, NULL);
++    }
+     char *to = g_strdup_printf("<name>%s</name>", T);
+     char *r = g_regex_replace_literal(re, c, -1, 0, to, 0, NULL);
+     if (r && strcmp(r, c))
+@@ -2628,7 +2693,7 @@
+         return 0;
+     }
+     if (accent) {
+-        accent_save(strcmp(accent, "default") ? accent : ACCENT_DEF);
++        accent_save(strcmp(accent, "default") ? accent : NULL);
+         g_free(accent);
+         if (theme < 0)
+             theme = theme_is_dark();
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -30,13 +30,30 @@
+ #include <stdlib.h>
+ 
+ #define APP_ID      "org.slitaz.cocon.prefs"
+-#define THEME_DARK  "SliTaz-Dark"
++#define FLAVOR_THEME "/etc/xdg/cocon/theme.conf"
+ #define SYS_DIR     "/etc/xdg/cocon"
+ 
+ static GtkApplication *g_app;
+ static GtkWidget *g_win, *g_stack;
+ static gboolean g_syncing;          /* widgets set from files: no write back */
+ 
++/* A flavor names its themes, wallpapers and accent in [theme] of
++ * /etc/xdg/cocon/theme.conf (cocon-ctrl reads the same keys); without
++ * the file, the SliTaz ones. */
++static const char *flavor(const char *key, const char *def) {
++    static GKeyFile *kf;
++    if (!kf) {
++        kf = g_key_file_new();
++        g_key_file_load_from_file(kf, FLAVOR_THEME, G_KEY_FILE_NONE, NULL);
++    }
++    char *v = g_key_file_get_string(kf, "theme", key, NULL);
++    const char *r = v && *g_strstrip(v) ? g_intern_string(v) : def;
++    g_free(v);
++    return r;
++}
++
++#define THEME_DARK flavor("gtk-dark", "SliTaz-Dark")
++
+ /* ---------- files ---------- */
+ 
+ static char *user_conf(const char *name) {
+@@ -261,14 +278,17 @@
+ static gboolean theme_is_dark(void) {
+     char *name = NULL;
+     g_object_get(gtk_settings_get_default(), "gtk-theme-name", &name, NULL);
+-    gboolean dark = name && g_str_has_prefix(name, THEME_DARK);
++    /* the dark theme or its accent copy <theme>-<rrggbb> */
++    size_t bl = strlen(THEME_DARK);
++    gboolean dark = name && !strncmp(name, THEME_DARK, bl)
++        && (!name[bl] || (name[bl] == '-' && strlen(name + bl + 1) == 6));
+     g_free(name);
+     return dark;
+ }
+ 
+ /* Accent: cocon-ctrl names the theme of an accent <theme>-<rrggbb>, the
+  * SliTaz orange keeps the plain name. The dots show the one in use. */
+-static const struct { const char *hex, *name; } accents[] = {
++static struct { const char *hex, *name; } accents[] = {
+     { "#fcaf3e", N_("SliTaz orange") }, { "#3584e4", N_("Blue") },
+     { "#2ec27e", N_("Green") },         { "#9141ac", N_("Purple") },
+     { "#8c1d40", N_("Burgundy") },      { "#6d7380", N_("Slate") },
+@@ -330,6 +350,9 @@
+ 
+ static GtkWidget *accent_dots(void) {
+     GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
++    /* the first dot is the theme's own accent: a flavor's, else orange */
++    accents[0].hex = flavor("accent-light", accents[0].hex);
++    accents[0].name = flavor("accent-name", accents[0].name);
+     for (unsigned i = 0; i < N_ACCENTS; i++) {
+         GtkWidget *b = gtk_button_new();
+         gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+@@ -410,9 +433,12 @@
+     g_free(k);
+     if (v && *v) return v;
+     g_free(v);
+-    if (i == 0) return g_strdup(w->dark ? WALL_DIR "/slitaz-dark.jpg" : WALL_DIR "/slitaz-light.jpg");
++    if (i == 0) return g_strdup(w->dark
++        ? flavor("wallpaper-dark", WALL_DIR "/slitaz-dark.jpg")
++        : flavor("wallpaper-light", WALL_DIR "/slitaz-light.jpg"));
+     if (i == 1) return g_strdup("fill");
+-    return g_strdup(w->dark ? "#0b0d10" : "#000000");
++    return g_strdup(w->dark ? flavor("background-dark", "#0b0d10")
++                            : flavor("background-light", "#000000"));
+ }
+ 
+ static void wall_sync(void) {
+--- a/files/src/cocon-files.c
++++ b/files/src/cocon-files.c
+@@ -5983,6 +5983,20 @@
+ #define WALLDIR "/usr/share/cocon/wallpapers"
+ #endif
+ 
++/* A flavor's default wallpapers ([theme] of /etc/xdg/cocon/theme.conf,
++ * as cocon-ctrl reads them), else the SliTaz ones */
++static char *flavor_get(const char *key, const char *def) {
++    GKeyFile *kf = g_key_file_new();
++    char *v = NULL;
++    if (g_key_file_load_from_file(kf, "/etc/xdg/cocon/theme.conf", G_KEY_FILE_NONE, NULL))
++        v = g_key_file_get_string(kf, "theme", key, NULL);
++    g_key_file_free(kf);
++    if (v && *g_strstrip(v))
++        return v;
++    g_free(v);
++    return g_strdup(def);
++}
++
+ /* Fresh account: our own SliTaz wallpaper matching the GTK theme in use
+  * (SliTaz-Dark by default), the same values cocon-ctrl dark mode writes. */
+ static void desk_cfg_default(void) {
+@@ -5992,10 +6006,13 @@
+         g_object_get(s, "gtk-theme-name", &name, NULL);
+     gboolean dark = !name || strstr(name, "Dark") || strstr(name, "dark");
+     g_free(name);
+-    dcfg.wallpaper = g_strdup(dark ? WALLDIR "/slitaz-dark.jpg"
+-                                   : WALLDIR "/slitaz-light.jpg");
++    dcfg.wallpaper = dark ? flavor_get("wallpaper-dark", WALLDIR "/slitaz-dark.jpg")
++                          : flavor_get("wallpaper-light", WALLDIR "/slitaz-light.jpg");
+     dcfg.mode = WP_FILL;
+-    gdk_rgba_parse(&dcfg.color, dark ? "#0b0d10" : "#000000");
++    char *bg = dark ? flavor_get("background-dark", "#0b0d10")
++                    : flavor_get("background-light", "#000000");
++    gdk_rgba_parse(&dcfg.color, bg);
++    g_free(bg);
+ }
+ 
+ /* [desktop] in files.conf; first run: take the user's pcmanfm desktop

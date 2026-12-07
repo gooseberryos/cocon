@@ -6,7 +6,9 @@ include /usr/share/dpkg/pkg-info.mk
 include /usr/share/dpkg/buildflags.mk
 
 # Every Cocon tool. cocon-dm is installed but not enabled (README.Debian).
-TOOLS := ctrl dash dm dock edit files image lock logout mon panel player prefs remote shot su welcome
+# Not cocon-welcome: a SliTaz welcome (SliTaz release, package manager,
+# installer and web links) with nothing to offer on Debian.
+TOOLS := ctrl dash dm dock edit files image lock logout mon panel player prefs remote shot su
 
 # Upstream compiles and links in one step and does not read LDFLAGS,
 # so pass the link flags with CFLAGS. CFLAGS goes through the

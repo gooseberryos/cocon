@@ -1,0 +1,156 @@
+Description: Start a compositor before the autostart; read a flavor's session.conf
+ A compositor started from XDG autostart races the other entries:
+ cocon-dock picks an alpha visual once, at startup, and stays opaque
+ when the compositor comes up after it.
+ .
+ cocon-session gets a compositor= key in session.conf. The command is
+ started once the window manager is up, respawned like the window
+ manager, and the autostart waits up to 2 seconds for it to hold the
+ _NET_WM_CM_Sn selection. Empty or "none" (the default) starts nothing.
+ .
+ session.conf is now also read from /etc/xdg/cocon/session.conf,
+ between /etc/cocon/session.conf and the user's copy, like the other
+ Cocon tools read a flavor's defaults from /etc/xdg/cocon.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/session/src/cocon-session.c
++++ b/session/src/cocon-session.c
+@@ -4,7 +4,12 @@
+  * - Session environment: /etc/profile.d, a D-Bus session bus when the
+  *   login manager did not start one, XDG_CURRENT_DESKTOP=Cocon.
+  * - Window manager first (wm= in session.conf, openbox by default), then
+- *   the XDG autostart entries once the window manager is up.
++ *   the compositor (compositor= in session.conf, none by default), then
++ *   the XDG autostart entries once the window manager is up. The
++ *   autostart waits a moment for the compositor, so the applications
++ *   that pick an alpha visual at startup (the dock) see it running.
++ * - session.conf: /etc/cocon, then /etc/xdg/cocon (a flavor's
++ *   defaults), then ~/.config/cocon; a later file wins key by key.
+  * - XSETTINGS manager: publishes the GTK settings.ini keys (theme, icons,
+  *   font, cursor, Xft) and follows the file with inotify, so a theme
+  *   change reaches the running applications without a reload command.
+@@ -49,11 +54,13 @@
+ 
+ #define DESKTOP "Cocon"
+ #define SYS_CONF "/etc/cocon/session.conf"
++#define FLAVOR_CONF "/etc/xdg/cocon/session.conf"
+ #define SYS_GTK "/etc/xdg/gtk-3.0/settings.ini"
+ #define MAX_CHILD 64
+ #define RESPAWN_MAX 3       /* crashes ... */
+ #define RESPAWN_WINDOW 60   /* ... per this many seconds */
+ #define WM_WAIT_MS 3000     /* autostart waits this long for the WM */
++#define COMP_WAIT_MS 2000   /* ... and this long for the compositor */
+ #define TERM_WAIT_MS 2000   /* children get this long after SIGTERM */
+ #define RELOAD_DELAY_MS 200 /* settings.ini written in several steps */
+ 
+@@ -155,6 +162,7 @@
+ /* ---------- configuration ---------- */
+ 
+ static char wm_cmd[256] = "openbox";
++static char comp_cmd[256] = "";   /* compositor, empty or "none": none */
+ 
+ static void conf_read(const char *path) {
+ 	FILE *f = fopen(path, "r");
+@@ -169,6 +177,8 @@
+ 		char *k = trim(l), *v = trim(eq + 1);
+ 		if (!strcmp(k, "wm"))
+ 			snprintf(wm_cmd, sizeof wm_cmd, "%s", v);
++		else if (!strcmp(k, "compositor"))
++			snprintf(comp_cmd, sizeof comp_cmd, "%s", v);
+ 	}
+ 	fclose(f);
+ }
+@@ -543,6 +553,33 @@
+ 	return check_prop(w) == w;
+ }
+ 
++/* The compositor (compositor= in session.conf), respawned like the
++ * window manager, then the autostart. The autostart waits until the
++ * compositor holds the _NET_WM_CM_Sn selection, COMP_WAIT_MS at most:
++ * GTK applications choose an alpha visual once, when they start. */
++static void session_apps(void) {
++	char sel[32];
++	int scr = DefaultScreen(dpy);
++	snprintf(sel, sizeof sel, "_NET_WM_CM_S%d", scr);
++	Atom cm = XInternAtom(dpy, sel, False);
++	if (*comp_cmd && strcmp(comp_cmd, "none")
++			&& XGetSelectionOwner(dpy, cm) == None) {
++		char cmd[300];
++		snprintf(cmd, sizeof cmd, "exec %s", comp_cmd);
++		msg("compositor: %s", comp_cmd);
++		child_add("compositor", cmd, 1, 0);
++		int waited = 0;
++		while (XGetSelectionOwner(dpy, cm) == None && waited < COMP_WAIT_MS) {
++			usleep(50000);
++			waited += 50;
++		}
++		if (XGetSelectionOwner(dpy, cm) == None)
++			msg("compositor not up after %d ms, starting the autostart",
++				COMP_WAIT_MS);
++	}
++	autostart();
++}
++
+ /* ---------- signals and main loop ---------- */
+ 
+ static int sig_pipe[2];
+@@ -727,6 +764,7 @@
+ 
+ 	char path[PATH_MAX];
+ 	conf_read(SYS_CONF);
++	conf_read(FLAVOR_CONF);
+ 	snprintf(path, sizeof path, "%s/cocon/session.conf", config_home());
+ 	conf_read(path);
+ 
+@@ -796,7 +834,7 @@
+ 		child_add(wm_cmd, cmd, 1, 1);
+ 		wm_deadline = now_ms() + WM_WAIT_MS;
+ 	} else {
+-		autostart();
++		session_apps();
+ 	}
+ 
+ 	ms_t reload_at = 0;
+@@ -824,7 +862,7 @@
+ 			if (ev.type == PropertyNotify && ev.xproperty.atom == a_wm_check
+ 					&& wm_deadline && wm_running()) {
+ 				wm_deadline = 0;
+-				autostart();
++				session_apps();
+ 			} else if (ev.type == SelectionClear && ev.xselectionclear.window == xs_win) {
+ 				msg("XSETTINGS selection taken by another manager");
+ 				XDestroyWindow(dpy, xs_win);
+@@ -864,7 +902,7 @@
+ 			msg("window manager not up after %d ms, starting the autostart",
+ 				WM_WAIT_MS);
+ 			wm_deadline = 0;
+-			autostart();
++			session_apps();
+ 		}
+ 	}
+ }
+--- a/session/data/session.conf
++++ b/session/data/session.conf
+@@ -1,5 +1,10 @@
+ # /etc/cocon/session.conf - Cocon desktop session (cocon-session).
+-# A user copy in ~/.config/cocon/session.conf wins.
++# A flavor's /etc/xdg/cocon/session.conf, then a user copy in
++# ~/.config/cocon/session.conf win, key by key.
+ 
+ # Window manager, started first. "none" when another program starts it.
+ wm=openbox
++
++# Compositor, started once the window manager is up and before the
++# autostart entries (respawned when it crashes). Empty or "none": none.
++#compositor=picom
+--- a/session/README.md
++++ b/session/README.md
+@@ -28,6 +28,7 @@
+ | Upgrade | `cocon-setup --migrate` and `--fix-openbox` for the home, before anything starts |
+ | XSETTINGS | publishes the keys of `gtk-3.0/settings.ini` (system `/etc/xdg`, then the user's): theme, icons, font, cursor, Xft. inotify follows the user file: a theme change reaches the running applications at once, no reload command |
+ | Window manager | `wm=` of `session.conf` (`~/.config/cocon/session.conf` wins over `/etc/cocon/session.conf`), `openbox` by default, `none` when another program starts it |
++| Compositor | `compositor=` of `session.conf`, none by default: started after the window manager and before the autostart, which waits up to 2 s for it; respawned when it crashes. `/etc/xdg/cocon/session.conf` (a flavor's defaults) sits between the system and the user file |
+ | Autostart | XDG autostart once the window manager is up (3 s at most): `~/.config/autostart` then `$XDG_CONFIG_DIRS/autostart`, a user file hides the system one of the same name; `Hidden`, `OnlyShowIn`/`NotShowIn` (Cocon), `TryExec`, `X-GNOME-Autostart-enabled=false` |
+ | Respawn | an entry with `X-Cocon-Respawn=true` (panel, dock, dash, ctrl, files desktop, lock watch) and the window manager start again after a crash (fatal signal or exit status not 0), 3 times a minute at most. Exit 0 or SIGTERM/KILL/INT/HUP is a choice: `kill` a tool to restart it by hand still works |
+ | End | SIGTERM (`cocon-logout`, `cocon-session --logout`): SIGTERM to every child, 2 s for them to leave, then the session exits and X with it. A clean window manager exit (Openbox "Exit") ends the session too |

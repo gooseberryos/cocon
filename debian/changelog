@@ -1,3 +1,25 @@
+cocon (0~hg20261205.r232-7) unstable; urgency=medium
+
+  * d/rules: do not build or install cocon-welcome. It is the SliTaz
+    first-login window (SliTaz release notes, package manager, installer,
+    forum and handbook links) and has nothing to offer on Debian; it
+    also cost about 30 MiB at every first login. Settings hides its
+    "Open" button when the program is missing.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 14:55:12 +0530
+
+cocon (0~hg20261205.r232-6) unstable; urgency=medium
+
+  * 0014-session-compositor: compositor= in session.conf, started after
+    the window manager and before the autostart (which waits for it, so
+    the dock gets its alpha visual); session.conf also read from
+    /etc/xdg/cocon.
+  * 0015-flavor-themes: dark mode, accents and default wallpapers read
+    the theme names from /etc/xdg/cocon/theme.conf; SliTaz values
+    without it.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 14:10:48 +0530
+
 cocon (0~hg20261205.r232-5) unstable; urgency=medium
 
   * 0008-dock-left-position: cocon-dock can sit on the left edge, full
