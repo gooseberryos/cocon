@@ -1,4 +1,4 @@
-Description: cocon-panel, cocon-dock: dark style in light mode too
+Description: cocon-panel, cocon-dock: dark style in light mode too; slim dock
  GNOME Shell keeps its top bar and dash dark whatever the application
  theme. Cocon's panel and dock take their colours from the GTK theme, so
  in light mode they are light.
@@ -13,6 +13,11 @@ Description: cocon-panel, cocon-dock: dark style in light mode too
  (0.92 before, seen only with a compositor). Without the keys nothing
  changes. The panel reads these keys from the system file when the
  user's panel.conf lacks them, so saving panel settings keeps the look.
+ .
+ The dock's padding, spacing, left border and button radius were fixed
+ for 48-pixel icons, so smaller icons did not make a slimmer bar. They
+ now scale with the icon size (unchanged at 48); with 32-pixel icons the
+ left bar is about 50 pixels wide, as GNOME's dash-to-dock "shrink".
 Forwarded: no
 Last-Update: 2026-12-07
 ---
@@ -128,7 +133,19 @@ Last-Update: 2026-12-07
  
 --- a/dock/README.md
 +++ b/dock/README.md
-@@ -93,6 +93,12 @@
+@@ -81,7 +81,10 @@
+ ```
+ 
+ Icon size: `--size N` > `COCON_DOCK_SIZE` (tests) > `~/.config/cocon/dock.conf`
+-(`[dock] size=`) > 48. Clamped to 32–96.
++(`[dock] size=`) > 48. Clamped to 32–96. Padding, spacing, the left
++border and the button radius scale with it (one eighth, one eighth, one
++sixth and one quarter of the size), so 32 gives a bar about 50 pixels
++wide; 48 keeps the old 6, 6, 8 and 12.
+ 
+ On/off: `[dock] enabled=false` in `dock.conf` (the preferences switch).
+ The autostart entry stays, `--daemon` then exits at once. Turning it
+@@ -93,6 +96,12 @@
  below the panel (from `_NET_WORKAREA`), with square corners and a Show
  Applications button at the foot that runs `cocon-dash --toggle`.
  
@@ -143,7 +160,39 @@ Last-Update: 2026-12-07
  `_NET_WM_STRUT_PARTIAL`, so maximized windows stop beside it (it still steps
 --- a/dock/src/cocon-dock.c
 +++ b/dock/src/cocon-dock.c
-@@ -1133,16 +1133,40 @@
+@@ -89,6 +89,13 @@
+ static GPtrArray *g_apps;           /* CoconFav* (all visible apps) */
+ static GPtrArray *g_order;          /* CoconFav* in favorites order (no ownership) */
+ static int g_icon_size = SIZE_DEFAULT;
++
++/* Spacing scales with the icon size, so small icons give a slim bar (as
++ * GNOME's dash-to-dock "shrink"); at the default 48 the values are the
++ * old fixed ones: padding and spacing 6, left border 8, radius 12. */
++static int dock_pad(void) { return MAX(3, g_icon_size / 8); }
++static int dock_border(void) { return MAX(4, g_icon_size / 6); }
++static int dock_radius(void) { return g_icon_size / 4; }
+ static gboolean g_daemon = FALSE;
+ static gboolean g_shown = FALSE;
+ static gint64 g_hold_until = 0;     /* monotonic: revealed bar stays till then */
+@@ -535,7 +542,7 @@
+ static GtkWidget *make_btn(CoconFav *a) {
+     GtkWidget *btn = gtk_button_new();
+     gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+-    int pad = 6;
++    int pad = dock_pad();
+     gtk_widget_set_size_request(btn, g_icon_size + pad * 2, g_icon_size + pad * 2);
+     GtkWidget *img = gtk_image_new();
+     gtk_widget_set_size_request(img, g_icon_size, g_icon_size);
+@@ -680,7 +687,7 @@
+     if (g_left) {
+         int y, span;
+         left_span(&g, &y, &span);
+-        if (w < 10) w = g_icon_size + 28;
++        if (w < 10) w = g_icon_size + 2 * (dock_pad() + dock_border());
+         int rw = 0, rh = 0;
+         gtk_widget_get_size_request(g_outer, &rw, &rh);
+         if (rh != span)
+@@ -1133,17 +1140,42 @@
      g_free(n);
  }
  
@@ -180,13 +229,45 @@ Last-Update: 2026-12-07
      char *css = g_strdup_printf(
 -        "#cocon-dock { background: rgba(%d,%d,%d,0.92); border-radius: %dpx; }"
 +        "#cocon-dock { background: rgba(%d,%d,%d,%s); border-radius: %dpx; }"
++        "#cocon-dock button { border-radius: %dpx; }"
          "#cocon-dock button:hover { background: rgba(%d,%d,%d,0.12); }",
 -        (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255),
+-        g_left ? 0 : CORNER_R,
 +        (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255), a,
-         g_left ? 0 : CORNER_R,
++        g_left ? 0 : CORNER_R, dock_radius(),
          (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
      gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
-@@ -1245,6 +1269,9 @@
+     g_free(css);
+@@ -1170,7 +1202,7 @@
+     if (g_apps_btn) gtk_widget_destroy(g_apps_btn);
+     g_apps_btn = NULL;
+     if (!g_left || !g_outer) return;
+-    int pad = 6;
++    int pad = dock_pad();
+     g_apps_btn = gtk_button_new();
+     gtk_widget_set_name(g_apps_btn, "cocon-dock-apps");
+     gtk_button_set_relief(GTK_BUTTON(g_apps_btn), GTK_RELIEF_NONE);
+@@ -1192,7 +1224,9 @@
+     GtkOrientation o = g_left ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
+     gtk_orientable_set_orientation(GTK_ORIENTABLE(g_outer), o);
+     gtk_orientable_set_orientation(GTK_ORIENTABLE(g_box), o);
+-    gtk_container_set_border_width(GTK_CONTAINER(g_outer), g_left ? 8 : 12);
++    gtk_container_set_border_width(GTK_CONTAINER(g_outer), g_left ? dock_border() : 12);
++    gtk_box_set_spacing(GTK_BOX(g_outer), dock_pad());
++    gtk_box_set_spacing(GTK_BOX(g_box), dock_pad());
+     if (!g_left)
+         gtk_widget_set_size_request(g_outer, -1, -1);
+     apps_btn_build();
+@@ -1235,7 +1269,7 @@
+ 
+     GtkCssProvider *css = gtk_css_provider_new();
+     gtk_css_provider_load_from_data(css,
+-        "#cocon-dock button { border-radius: 12px; padding: 0; }", -1, NULL);
++        "#cocon-dock button { padding: 0; }", -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     gtk_widget_set_name(g_win, "cocon-dock");
+@@ -1245,6 +1279,9 @@
      dock_theme_css(NULL);
      g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
          G_CALLBACK(on_theme_changed), NULL);
@@ -196,7 +277,7 @@ Last-Update: 2026-12-07
  
      /* g_outer: the favorites (g_box) and, left mode, Show Applications
       * at the far end. Orientation and borders come from dock_layout(). */
-@@ -1323,6 +1350,7 @@
+@@ -1323,6 +1360,7 @@
      if (e == G_FILE_MONITOR_EVENT_CHANGED ||
          e == G_FILE_MONITOR_EVENT_CREATED ||
          e == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
@@ -204,3 +285,12 @@ Last-Update: 2026-12-07
          gboolean left = config_load_left();
          gboolean ah = config_load_autohide(left);
          if (left != g_left || ah != g_autohide) {
+@@ -1340,6 +1378,8 @@
+         if (s != g_icon_size) {
+             g_icon_size = s;
+             if (dbg()) g_printerr("cocon-dock-debug: size -> %d\n", s);
++            dock_layout();      /* padding and spacing follow the size */
++            dock_theme_css(NULL);
+             rebuild_dock();
+         }
+     }

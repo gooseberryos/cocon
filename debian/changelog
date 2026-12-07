@@ -1,3 +1,11 @@
+cocon (0~hg20261205.r232-10) unstable; urgency=medium
+
+  * Patch 0017: the dock's padding, spacing, left border and button
+    radius scale with the icon size, so 32-pixel icons give a slim bar
+    (about 50 pixels on the left); unchanged at the default 48.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 21:30:00 +0530
+
 cocon (0~hg20261205.r232-9) unstable; urgency=medium
 
   * Add patch 0016: cocon-dm hands the Plymouth boot splash over to the
