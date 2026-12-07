@@ -1,3 +1,11 @@
+cocon (0~hg20261205.r232-11) unstable; urgency=medium
+
+  * Add patch 0018: cocon-dash opens at its final layout. The window is
+    sized to the monitor before it shows and the grid columns are set
+    before the first frame, so the tiles no longer jump on every open.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 22:00:00 +0530
+
 cocon (0~hg20261205.r232-10) unstable; urgency=medium
 
   * Patch 0017: the dock's padding, spacing, left border and button
