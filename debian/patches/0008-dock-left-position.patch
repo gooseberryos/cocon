@@ -1,0 +1,712 @@
+Description: dock: left position (full height, Show Applications), auto-hide setting
+ Adds [dock] position=bottom|left and autohide=true|false to dock.conf.
+ .
+ Left: a vertical bar the full height of the primary monitor below the
+ panel (from _NET_WORKAREA), square corners, and a Show Applications button
+ at its foot that runs cocon-dash --toggle.
+ .
+ autohide=false keeps the dock on screen and reserves its edge with
+ _NET_WM_STRUT_PARTIAL, so maximized windows stop beside it. autohide=true
+ keeps the old behaviour at the bottom (hidden while any window is open)
+ and, on the left, hides the dock only while a window overlaps it
+ (intellihide). Default: on at the bottom, off on the left, so the bottom
+ dock behaves as before unless configured.
+ .
+ Keys missing from ~/.config/cocon/dock.conf are read from
+ cocon/dock.conf in the system config dirs (/etc/xdg), so a distribution
+ can ship defaults. Settings reload live. cocon-prefs gets Position and
+ Auto-hide rows on its Dock page.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+diff --git a/dock/README.md b/dock/README.md
+index 586c959..40d239e 100644
+--- a/dock/README.md
++++ b/dock/README.md
+@@ -88,8 +88,24 @@ The autostart entry stays, `--daemon` then exits at once. Turning it
+ off stops the running dock; turning it on from the menu starts it
+ right away.
+ 
+-Behavior: pure overlay, no strut — maximized windows keep their geometry and
+-the bar floats above them (`keep_above`). The bar never steals focus
++Position: `[dock] position=bottom` (default) or `left` (`COCON_DOCK_POSITION`
++for tests). On the left the bar runs the full height of the primary monitor
++below the panel (from `_NET_WORKAREA`), with square corners and a Show
++Applications button at the foot that runs `cocon-dash --toggle`.
++
++Auto-hide: `[dock] autohide=true|false`. Default on at the bottom, off on the
++left. Off keeps the bar on screen and reserves its edge with
++`_NET_WM_STRUT_PARTIAL`, so maximized windows stop beside it (it still steps
++aside for a fullscreen window). On, at the bottom: hidden as soon as a window
++is open; on the left: hidden only while a window overlaps the bar
++(intellihide). The screen edge on the dock's side reveals it.
++
++Position, auto-hide, size and enabled missing from `~/.config/cocon/dock.conf`
++are read from `/etc/xdg/cocon/dock.conf`, so a distribution can ship its own
++defaults. All of them reload live; the Dock page of cocon-prefs sets them.
++
++Bottom with auto-hide on (the default): pure overlay, no strut — maximized
++windows keep their geometry and the bar floats above them (`keep_above`). The bar never steals focus
+ (`accept_focus=FALSE`): clicking an icon launches without focusing the dock.
+ Poll every 200 ms: EWMH `_NET_CLIENT_LIST` / `_NET_CURRENT_DESKTOP` /
+ `_NET_WM_DESKTOP` / `_NET_WM_WINDOW_TYPE` / `_NET_WM_STATE` (hidden and
+diff --git a/dock/src/cocon-dock.c b/dock/src/cocon-dock.c
+index d74865b..2b52874 100644
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -12,6 +12,13 @@
+  * - Settings (on/off, icon size, favorites) are in cocon-prefs, page Dock:
+  *   `cocon-dock --prefs` and the right-click Preferences open it. Off is
+  *   `enabled=false` in ~/.config/cocon/dock.conf: the daemon then exits.
++ * - [dock] position=bottom (default) or left. Left: a full-height bar on
++ *   the left edge under the panel, with a Show Applications button
++ *   (cocon-dash) at its foot. autohide=false keeps the dock on screen and
++ *   reserves its space (strut), so maximized windows stop beside it;
++ *   autohide=true hides it (left: only when a window covers it). Default:
++ *   autohide on at the bottom, off on the left. Keys missing from the
++ *   user's dock.conf are read from /etc/xdg/cocon/dock.conf.
+  *
+  * Build: see src/Makefile. Runtime deps: gtk+3, glib, X11 (already on SliTaz).
+  * Copyright (C) 2026 SliTaz GNU/Linux - BSD License
+@@ -74,6 +81,11 @@ static const char *DEFAULT_FAVS[] = {
+ 
+ static GtkApplication *g_app;
+ static GtkWidget *g_win, *g_box;
++static GtkWidget *g_outer;          /* g_box (favorites) + g_apps_btn */
++static GtkWidget *g_apps_btn;       /* Show Applications, left mode only */
++static gboolean g_left = FALSE;     /* position=left */
++static gboolean g_autohide = TRUE;  /* FALSE: always shown, with a strut */
++static GdkRectangle g_rect;         /* where the dock was last placed */
+ static GPtrArray *g_apps;           /* CoconFav* (all visible apps) */
+ static GPtrArray *g_order;          /* CoconFav* in favorites order (no ownership) */
+ static int g_icon_size = SIZE_DEFAULT;
+@@ -90,6 +102,9 @@ static void prefs_show(void);
+ static void dock_position(void);
+ static gboolean mapped_in_x(void);
+ static void dock_shape(void);
++static void dock_layout(void);
++static void apps_btn_build(void);
++static gboolean dock_theme_css(gpointer data);
+ 
+ static gboolean dbg(void) {
+     return getenv("COCON_DOCK_DEBUG") != NULL;
+@@ -275,38 +290,70 @@ static int clamp_size(int s) {
+     return CLAMP(s, SIZE_MIN, SIZE_MAX);
+ }
+ 
+-static int config_load_size(void) {
+-    const char *env = getenv("COCON_DOCK_SIZE");
+-    if (env && env[0]) return clamp_size(atoi(env));
+-    char *p = conf_path();
++/* A [dock] key (new string, stripped) from the user's dock.conf, else
++ * from cocon/dock.conf in the system config dirs (/etc/xdg: the flavor's
++ * or the admin's defaults). NULL when no file sets it. */
++static char *config_get(const char *key) {
++    char *v = NULL, *p = conf_path();
+     GKeyFile *kf = g_key_file_new();
+-    int size = SIZE_DEFAULT;
+-    if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
+-        GError *err = NULL;
+-        int v = g_key_file_get_integer(kf, "dock", "size", &err);
+-        if (!err) size = clamp_size(v);
+-        g_clear_error(&err);
+-    }
++    if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL))
++        v = g_key_file_get_string(kf, "dock", key, NULL);
+     g_key_file_free(kf);
+     g_free(p);
++    const char * const *dirs = g_get_system_config_dirs();
++    for (int i = 0; !v && dirs[i]; i++) {
++        p = g_build_filename(dirs[i], "cocon", "dock.conf", NULL);
++        kf = g_key_file_new();
++        if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL))
++            v = g_key_file_get_string(kf, "dock", key, NULL);
++        g_key_file_free(kf);
++        g_free(p);
++    }
++    if (v) g_strstrip(v);
++    return v;
++}
++
++/* true/false, yes/no, 1/0; `def` when unset or anything else */
++static gboolean config_get_bool(const char *key, gboolean def) {
++    char *v = config_get(key);
++    gboolean r = def;
++    if (v && (!g_ascii_strcasecmp(v, "true") || !strcmp(v, "1")
++              || !g_ascii_strcasecmp(v, "yes")))
++        r = TRUE;
++    else if (v && (!g_ascii_strcasecmp(v, "false") || !strcmp(v, "0")
++                   || !g_ascii_strcasecmp(v, "no")))
++        r = FALSE;
++    g_free(v);
++    return r;
++}
++
++static int config_load_size(void) {
++    const char *env = getenv("COCON_DOCK_SIZE");
++    if (env && env[0]) return clamp_size(atoi(env));
++    char *v = config_get("size");
++    int size = v && atoi(v) > 0 ? clamp_size(atoi(v)) : SIZE_DEFAULT;
++    g_free(v);
+     return size;
+ }
+ 
+ /* [dock] enabled=false: the user turned the dock off in cocon-prefs,
+  * the autostarted daemon exits at once. Default on. */
+ static gboolean config_load_enabled(void) {
+-    char *p = conf_path();
+-    GKeyFile *kf = g_key_file_new();
+-    gboolean on = TRUE;
+-    if (g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL)) {
+-        GError *err = NULL;
+-        gboolean v = g_key_file_get_boolean(kf, "dock", "enabled", &err);
+-        if (!err) on = v;
+-        g_clear_error(&err);
+-    }
+-    g_key_file_free(kf);
+-    g_free(p);
+-    return on;
++    return config_get_bool("enabled", TRUE);
++}
++
++/* [dock] position=left (COCON_DOCK_POSITION wins), else the bottom */
++static gboolean config_load_left(void) {
++    const char *env = getenv("COCON_DOCK_POSITION");
++    char *v = env && env[0] ? g_strdup(env) : config_get("position");
++    gboolean left = v && !g_ascii_strcasecmp(v, "left");
++    g_free(v);
++    return left;
++}
++
++/* [dock] autohide: on by default at the bottom, off on the left */
++static gboolean config_load_autohide(gboolean left) {
++    return config_get_bool("autohide", !left);
+ }
+ 
+ /* ---------- apps ---------- */
+@@ -533,32 +580,125 @@ static void rebuild_dock(void) {
+         gtk_container_add(GTK_CONTAINER(g_box), a->btn);
+     }
+     gtk_widget_show_all(g_box);
++    apps_btn_build();
+     dock_position();
+ }
+ 
+ /* ---------- show / hide / position ---------- */
+ 
+-static void dock_position(void) {
+-    if (!g_win) return;
++static GdkRectangle monitor_geo(void) {
+     GdkDisplay *d = gdk_display_get_default();
+     GdkMonitor *m = d ? gdk_display_get_primary_monitor(d) : NULL;
++    if (!m && d) m = gdk_display_get_monitor(d, 0);
+     GdkRectangle g = { 0, 0, 800, 600 };
+     if (m) gdk_monitor_get_geometry(m, &g);
++    return g;
++}
++
++/* Left mode: the vertical span free of other docks' struts (cocon-panel
++ * at the top), from the current desktop's _NET_WORKAREA clipped to the
++ * monitor. Its left edge holds our own strut: not used. */
++static void left_span(const GdkRectangle *g, int *y, int *h) {
++    *y = g->y;
++    *h = g->height;
++    Display *dpy = gdk_x11_display_get_xdisplay(gdk_display_get_default());
++    Window root = DefaultRootWindow(dpy);
++    Atom actual = None;
++    int fmt = 0;
++    unsigned long n = 0, extra = 0, desk = 0;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False),
++            0, 1, False, XA_CARDINAL, &actual, &fmt, &n, &extra, &data) == Success && data) {
++        if (n > 0) desk = *(unsigned long *)data;
++        XFree(data);
++        data = NULL;
++    }
++    if (XGetWindowProperty(dpy, root, XInternAtom(dpy, "_NET_WORKAREA", False),
++            0, 1024, False, XA_CARDINAL, &actual, &fmt, &n, &extra, &data) == Success && data) {
++        long *wa = (long *)data;
++        if (n < 4 * (desk + 1)) desk = 0;
++        if (n >= 4) {
++            int top = MAX(g->y, (int)wa[4 * desk + 1]);
++            int bot = MIN(g->y + g->height, (int)(wa[4 * desk + 1] + wa[4 * desk + 3]));
++            if (bot - top > g->height / 2) { *y = top; *h = bot - top; }
++        }
++        XFree(data);
++    }
++}
++
++/* Reserve the dock's edge (autohide off) or nothing: _NET_WM_STRUT(_PARTIAL)
++ * on our window, rewritten only on change. left=FALSE: the bottom edge. */
++static long g_strut[12];
++static gboolean g_strut_set = FALSE;
++
++static void strut_forget(void) {
++    g_strut_set = FALSE;
++}
++
++static void dock_strut(gboolean on) {
++    if (!g_win || !gtk_widget_get_realized(g_win)) return;
++    GdkWindow *gw = gtk_widget_get_window(g_win);
++    Display *dpy = gdk_x11_display_get_xdisplay(gdk_window_get_display(gw));
++    Window xid = gdk_x11_window_get_xid(gw);
++    long s[12] = { 0 };
++    if (on && g_left) {
++        s[0] = g_rect.x + g_rect.width;              /* left */
++        s[4] = g_rect.y;                             /* left_start_y */
++        s[5] = g_rect.y + g_rect.height - 1;         /* left_end_y */
++    } else if (on) {
++        int root_h = DisplayHeight(dpy, DefaultScreen(dpy));
++        s[3] = root_h - g_rect.y;                    /* bottom */
++        s[10] = g_rect.x;                            /* bottom_start_x */
++        s[11] = g_rect.x + g_rect.width - 1;         /* bottom_end_x */
++    }
++    if (g_strut_set && !memcmp(s, g_strut, sizeof s)) return;
++    memcpy(g_strut, s, sizeof s);
++    g_strut_set = TRUE;
++    if (!on) {
++        XDeleteProperty(dpy, xid, XInternAtom(dpy, "_NET_WM_STRUT_PARTIAL", False));
++        XDeleteProperty(dpy, xid, XInternAtom(dpy, "_NET_WM_STRUT", False));
++    } else {
++        XChangeProperty(dpy, xid, XInternAtom(dpy, "_NET_WM_STRUT_PARTIAL", False),
++            XA_CARDINAL, 32, PropModeReplace, (unsigned char *)s, 12);
++        XChangeProperty(dpy, xid, XInternAtom(dpy, "_NET_WM_STRUT", False),
++            XA_CARDINAL, 32, PropModeReplace, (unsigned char *)s, 4);
++    }
++    gdk_display_flush(gdk_window_get_display(gw));
++}
++
++static void dock_position(void) {
++    if (!g_win) return;
++    GdkRectangle g = monitor_geo();
+     gint w = 0, h = 0;
+-    if (g_box) {
++    if (g_outer) {
+         /* Preferred size already includes the box border: use as-is. */
+         GtkRequisition req;
+-        gtk_widget_get_preferred_size(g_box, &req, NULL);
++        gtk_widget_get_preferred_size(g_outer, &req, NULL);
+         w = req.width;
+         h = req.height;
+     }
+-    if (w < 10) { /* fallback estimate before first allocation */
+-        int n = (int)(g_order ? g_order->len : 0);
+-        w = n * (g_icon_size + 18) + 24;
+-        h = g_icon_size + 28;
++    if (g_left) {
++        int y, span;
++        left_span(&g, &y, &span);
++        if (w < 10) w = g_icon_size + 28;
++        int rw = 0, rh = 0;
++        gtk_widget_get_size_request(g_outer, &rw, &rh);
++        if (rh != span)
++            gtk_widget_set_size_request(g_outer, -1, span);
++        gtk_window_move(GTK_WINDOW(g_win), g.x, y);
++        g_rect = (GdkRectangle){ g.x, y, w, span };
++    } else {
++        if (w < 10) { /* fallback estimate before first allocation */
++            int n = (int)(g_order ? g_order->len : 0);
++            w = n * (g_icon_size + 18) + 24;
++            h = g_icon_size + 28;
++        }
++        g_rect = (GdkRectangle){ g.x + (g.width - w) / 2,
++            g.y + g.height - h - 10, w, h };
++        gtk_window_move(GTK_WINDOW(g_win), g_rect.x, g_rect.y);
+     }
+-    gtk_window_move(GTK_WINDOW(g_win), g.x + (g.width - w) / 2,
+-        g.y + g.height - h - 10);
++    if (gtk_widget_get_visible(g_win))
++        dock_strut(!g_autohide);
+ }
+ 
+ static void dock_show(void) {
+@@ -568,6 +708,7 @@ static void dock_show(void) {
+     if (!gtk_widget_is_visible(g_win)) {
+         gtk_widget_show_all(g_win);
+         gtk_window_present(GTK_WINDOW(g_win));
++        strut_forget(); /* a new map: write the strut again */
+         /* Sticky is set at build time but lost across a WM remap. */
+         gtk_window_stick(GTK_WINDOW(g_win));
+     }
+@@ -601,6 +742,11 @@ static void dock_position_cb(GtkWidget *w, GdkRectangle *a, gpointer u) {
+  * corners (opaque window background). Reapplied on every allocate. */
+ static void dock_shape(void) {
+     if (!g_win || !gtk_widget_get_realized(g_win)) return;
++    if (g_left) {
++        /* flush with the screen edge, full height: square corners */
++        gtk_widget_shape_combine_region(g_win, NULL);
++        return;
++    }
+     GtkAllocation a;
+     gtk_widget_get_allocation(g_win, &a);
+     int w = a.width, h = a.height, r = CORNER_R;
+@@ -732,8 +878,11 @@ static unsigned long window_desktop(Window w, unsigned long cur) {
+     return cur; /* sticky / unspecified: counts on every desktop */
+ }
+ 
+-/* Any mapped normal window on the current desktop (excluding ourselves)? */
+-static gboolean has_window_on_current(void) {
++typedef gboolean (*WinPred)(Window w);
++
++/* Any mapped, not hidden, normal window on the current desktop (excluding
++ * ourselves) for which pred (NULL: any) is TRUE? */
++static gboolean any_window_on_current(WinPred pred) {
+     if (!g_xdpy) return FALSE;
+     Atom prop = xa("_NET_CLIENT_LIST");
+     Atom actual = None;
+@@ -757,81 +906,103 @@ static gboolean has_window_on_current(void) {
+         if (d != cur && d != 0xFFFFFFFFUL) continue;
+         if (window_is_hidden(wins[i])) continue;
+         if (!window_is_normal(wins[i])) continue;
+-        found = TRUE;
++        if (!pred || pred(wins[i]))
++            found = TRUE;
+     }
+     XFree(data);
+     return found;
+ }
+ 
++static gboolean has_window_on_current(void) {
++    return any_window_on_current(NULL);
++}
++
++static gboolean window_is_fullscreen(Window w) {
++    return window_has_state(w, "_NET_WM_STATE_FULLSCREEN");
++}
++
+ /* Fullscreen window on the current desktop? The dock stays off then:
+  * revealing above a fullscreen app makes no sense. */
+ static gboolean has_fullscreen_on_current(void) {
+-    if (!g_xdpy) return FALSE;
+-    Atom prop = xa("_NET_CLIENT_LIST");
++    return any_window_on_current(window_is_fullscreen);
++}
++
++/* Does w (with its frame, _NET_FRAME_EXTENTS) overlap the dock? */
++static gboolean window_covers_dock(Window w) {
++    XWindowAttributes at = { 0 };
++    Window child = 0;
++    int x = 0, y = 0;
++    if (!XGetWindowAttributes(g_xdpy, w, &at)) return FALSE;
++    if (!XTranslateCoordinates(g_xdpy, w, DefaultRootWindow(g_xdpy),
++            0, 0, &x, &y, &child))
++        return FALSE;
++    long ext[4] = { 0, 0, 0, 0 };
+     Atom actual = None;
+     int fmt = 0;
+     unsigned long n = 0, extra = 0;
+     unsigned char *data = NULL;
+-    if (XGetWindowProperty(g_xdpy, DefaultRootWindow(g_xdpy), prop,
+-            0, 1024, False, XA_WINDOW, &actual, &fmt, &n, &extra,
+-            &data) != Success || !data)
+-        return FALSE;
+-    Window *wins = (Window *)data;
+-    Window self = self_xid();
+-    unsigned long cur = cur_desktop();
+-    gboolean found = FALSE;
+-    for (unsigned long i = 0; i < n && !found; i++) {
+-        if (wins[i] == self || wins[i] == 0) continue;
+-        XWindowAttributes at = { 0 };
+-        if (!XGetWindowAttributes(g_xdpy, wins[i], &at)) continue;
+-        if (at.map_state != IsViewable) continue;
+-        unsigned long d = window_desktop(wins[i], cur);
+-        if (d != cur && d != 0xFFFFFFFFUL) continue;
+-        if (window_is_hidden(wins[i])) continue;
+-        if (!window_is_normal(wins[i])) continue;
+-        if (window_has_state(wins[i], "_NET_WM_STATE_FULLSCREEN"))
+-            found = TRUE;
++    if (XGetWindowProperty(g_xdpy, w, xa("_NET_FRAME_EXTENTS"), 0, 4, False,
++            XA_CARDINAL, &actual, &fmt, &n, &extra, &data) == Success && data) {
++        for (unsigned long i = 0; i < n && i < 4; i++)
++            ext[i] = ((long *)data)[i];
++        XFree(data);
+     }
+-    XFree(data);
+-    return found;
++    GdkRectangle r = { x - (int)ext[0], y - (int)ext[2],
++        at.width + (int)(ext[0] + ext[1]), at.height + (int)(ext[2] + ext[3]) };
++    return gdk_rectangle_intersect(&r, &g_rect, NULL);
+ }
+ 
+-/* Pointer height (root Y) on the primary monitor, -1 on failure. */
+-static int pointer_y(void) {
+-    if (!g_xdpy) return -1;
+-    Window root = DefaultRootWindow(g_xdpy), child = 0;
+-    int rx = 0, ry = 0, wx = 0, wy = 0;
+-    unsigned int mask = 0;
+-    if (!XQueryPointer(g_xdpy, root, &root, &child,
+-            &rx, &ry, &wx, &wy, &mask))
+-        return -1;
+-    return ry;
++/* Intellihide: a window on the current desktop covers the dock? */
++static gboolean has_window_over_dock(void) {
++    return any_window_on_current(window_covers_dock);
+ }
+ 
+-static int monitor_bottom(void) {
+-    GdkDisplay *d = gdk_display_get_default();
+-    GdkMonitor *m = d ? gdk_display_get_primary_monitor(d) : NULL;
+-    GdkRectangle g = { 0, 0, 800, 600 };
+-    if (m) gdk_monitor_get_geometry(m, &g);
+-    return g.y + g.height;
++/* Pointer position (root), FALSE on failure. */
++static gboolean pointer_xy(int *x, int *y) {
++    if (!g_xdpy) return FALSE;
++    Window root = DefaultRootWindow(g_xdpy), child = 0;
++    int wx = 0, wy = 0;
++    unsigned int mask = 0;
++    return XQueryPointer(g_xdpy, root, &root, &child, x, y, &wx, &wy, &mask);
+ }
+ 
+-/* Pointer touching the bottom edge of the primary monitor? */
+-static gboolean pointer_at_bottom(void) {
+-    int ry = pointer_y();
+-    return ry >= 0 && ry >= monitor_bottom() - EDGE_PX;
++/* Pointer touching the dock's edge (bottom or left) of the primary monitor? */
++static gboolean pointer_at_edge(void) {
++    int x, y;
++    if (!pointer_xy(&x, &y)) return FALSE;
++    GdkRectangle g = monitor_geo();
++    if (g_left)
++        return x <= g.x + EDGE_PX - 1 && y >= g.y && y < g.y + g.height;
++    return y >= g.y + g.height - EDGE_PX;
+ }
+ 
+ /* Pointer inside the dock zone (bar + approach margin)? */
+ static gboolean pointer_in_zone(void) {
+-    int ry = pointer_y();
+-    return ry >= 0 && ry >= monitor_bottom() - HOLD_PX;
++    int x, y;
++    if (!pointer_xy(&x, &y)) return FALSE;
++    GdkRectangle g = monitor_geo();
++    if (g_left)
++        return x <= g.x + g_rect.width + 40;
++    return y >= g.y + g.height - HOLD_PX;
+ }
+ 
+ static gboolean poll_cb(gpointer u) {
+     (void)u;
+     if (!g_daemon) return G_SOURCE_CONTINUE;
+-    gboolean busy = has_window_on_current();
++    if (!g_autohide) {
++        /* Always on screen (strut reserved), except over a fullscreen app. */
++        if (has_fullscreen_on_current()) {
++            if (g_shown) dock_hide();
++        } else if (!g_shown || !mapped_in_x()) {
++            dock_show();
++        } else {
++            dock_position(); /* follows panel and screen size changes */
++        }
++        return G_SOURCE_CONTINUE;
++    }
++    /* Bottom: hidden as soon as any window is open. Left (intellihide):
++     * hidden only while a window covers the bar. */
++    gboolean busy = g_left ? has_window_over_dock() : has_window_on_current();
+     gint64 now = g_get_monotonic_time();
+     if (dbg())
+         g_printerr("cocon-dock-debug: busy=%d shown=%d size=%d n=%u\n",
+@@ -851,8 +1022,8 @@ static gboolean poll_cb(gpointer u) {
+         /* Fullscreen app: dock stays off, no edge reveal. */
+         g_hold_until = 0;
+         if (g_shown) dock_hide();
+-    } else if (pointer_at_bottom() || (g_shown && pointer_in_zone())) {
+-        /* Only the bottom edge reveals; the zone just holds a visible
++    } else if (pointer_at_edge() || (g_shown && pointer_in_zone())) {
++        /* Only the screen edge reveals; the zone just holds a visible
+          * dock, so the user can move up and click an icon. Working low
+          * on the screen no longer pops it up. */
+         g_hold_until = now + (gint64)HOLD_MS * 1000;
+@@ -969,9 +1140,10 @@ static gboolean dock_theme_css(gpointer data) {
+     theme_rgba(ctx, "bg_color", "#14161a", &bg);
+     theme_rgba(ctx, "fg_color", "#ffffff", &fg);
+     char *css = g_strdup_printf(
+-        "#cocon-dock { background: rgba(%d,%d,%d,0.92); border-radius: 16px; }"
++        "#cocon-dock { background: rgba(%d,%d,%d,0.92); border-radius: %dpx; }"
+         "#cocon-dock button:hover { background: rgba(%d,%d,%d,0.12); }",
+         (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255),
++        g_left ? 0 : CORNER_R,
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+     g_free(css);
+@@ -984,6 +1156,54 @@ static void on_theme_changed(GObject *o, GParamSpec *p, gpointer data) {
+     g_idle_add(dock_theme_css, NULL);
+ }
+ 
++static void on_apps_clicked(GtkButton *b, gpointer u) {
++    (void)b; (void)u;
++    GError *e = NULL;
++    if (!g_spawn_command_line_async("cocon-dash --toggle", &e)) {
++        g_warning("cocon-dock: cocon-dash: %s", e->message);
++        g_error_free(e);
++    }
++}
++
++/* Show Applications (left mode): a grid button sized like the icons. */
++static void apps_btn_build(void) {
++    if (g_apps_btn) gtk_widget_destroy(g_apps_btn);
++    g_apps_btn = NULL;
++    if (!g_left || !g_outer) return;
++    int pad = 6;
++    g_apps_btn = gtk_button_new();
++    gtk_widget_set_name(g_apps_btn, "cocon-dock-apps");
++    gtk_button_set_relief(GTK_BUTTON(g_apps_btn), GTK_RELIEF_NONE);
++    gtk_widget_set_size_request(g_apps_btn, g_icon_size + pad * 2, g_icon_size + pad * 2);
++    GtkWidget *img = gtk_image_new_from_icon_name("view-app-grid-symbolic",
++        GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), g_icon_size * 2 / 3);
++    gtk_container_add(GTK_CONTAINER(g_apps_btn), img);
++    gtk_widget_set_tooltip_text(g_apps_btn, _("Show Applications"));
++    gtk_widget_set_can_focus(g_apps_btn, FALSE);
++    g_signal_connect(g_apps_btn, "clicked", G_CALLBACK(on_apps_clicked), NULL);
++    gtk_box_pack_end(GTK_BOX(g_outer), g_apps_btn, FALSE, FALSE, 0);
++    gtk_widget_show_all(g_apps_btn);
++}
++
++/* Apply g_left: box orientation, borders, corners, strut. */
++static void dock_layout(void) {
++    if (!g_outer) return;
++    GtkOrientation o = g_left ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
++    gtk_orientable_set_orientation(GTK_ORIENTABLE(g_outer), o);
++    gtk_orientable_set_orientation(GTK_ORIENTABLE(g_box), o);
++    gtk_container_set_border_width(GTK_CONTAINER(g_outer), g_left ? 8 : 12);
++    if (!g_left)
++        gtk_widget_set_size_request(g_outer, -1, -1);
++    apps_btn_build();
++    strut_forget();
++    if (gtk_widget_get_realized(g_win)) {
++        dock_strut(FALSE);
++        dock_shape();
++    }
++    if (g_theme_css) dock_theme_css(NULL);
++}
++
+ static void build_ui(void) {
+     g_win = gtk_application_window_new(g_app);
+     gtk_window_set_title(GTK_WINDOW(g_win), "Cocon Dock");
+@@ -1026,9 +1246,13 @@ static void build_ui(void) {
+     g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+         G_CALLBACK(on_theme_changed), NULL);
+ 
++    /* g_outer: the favorites (g_box) and, left mode, Show Applications
++     * at the far end. Orientation and borders come from dock_layout(). */
++    g_outer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+     g_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+-    gtk_container_set_border_width(GTK_CONTAINER(g_box), 12);
+-    gtk_container_add(GTK_CONTAINER(g_win), g_box);
++    gtk_box_pack_start(GTK_BOX(g_outer), g_box, FALSE, FALSE, 0);
++    gtk_container_add(GTK_CONTAINER(g_win), g_outer);
++    dock_layout();
+ 
+     static const GtkTargetEntry targets[] = {
+         { "text/uri-list", 0, 0 },
+@@ -1096,10 +1320,22 @@ static void on_apps_changed(GAppInfoMonitor *m, gpointer u) {
+ static void on_conf_changed(GFileMonitor *m, GFile *f, GFile *o,
+         GFileMonitorEvent e, gpointer u) {
+     (void)m; (void)f; (void)o; (void)u;
+-    if (g_size_cli) return; /* explicit --size wins over the file */
+     if (e == G_FILE_MONITOR_EVENT_CHANGED ||
+         e == G_FILE_MONITOR_EVENT_CREATED ||
+         e == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
++        gboolean left = config_load_left();
++        gboolean ah = config_load_autohide(left);
++        if (left != g_left || ah != g_autohide) {
++            g_left = left;
++            g_autohide = ah;
++            if (dbg()) g_printerr("cocon-dock-debug: left=%d autohide=%d\n", left, ah);
++            gboolean was = g_shown;
++            dock_hide();        /* remapped by the poll loop or below */
++            dock_layout();
++            rebuild_dock();
++            if (was && !g_daemon) dock_show();
++        }
++        if (g_size_cli) return; /* explicit --size wins over the file */
+         int s = config_load_size();
+         if (s != g_icon_size) {
+             g_icon_size = s;
+@@ -1153,8 +1389,8 @@ static void debug_dump(void) {
+         g_ptr_array_free(ids, TRUE);
+     }
+     if (g_xdpy)
+-        g_printerr("cocon-dock-debug: busy=%d bottom=%d\n",
+-            has_window_on_current(), pointer_at_bottom());
++        g_printerr("cocon-dock-debug: busy=%d edge=%d left=%d autohide=%d\n",
++            has_window_on_current(), pointer_at_edge(), g_left, g_autohide);
+ }
+ 
+ /* ---------- application ---------- */
+@@ -1170,6 +1406,8 @@ static void on_startup(GApplication *app, gpointer u) {
+     (void)app; (void)u;
+     g_unsetenv("GDK_GL");   /* read by gtk_init, not for launched apps */
+     if (!g_size_cli) g_icon_size = config_load_size();
++    g_left = config_load_left();
++    g_autohide = config_load_autohide(g_left);
+     load_apps();
+     build_ui();
+     rebuild_dock();
+diff --git a/prefs/src/cocon-prefs.c b/prefs/src/cocon-prefs.c
+index 9b2f6f9..2d05dbb 100644
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -795,6 +795,43 @@ static void page_lock(void) {
+ 
+ static const Key K_D_ON = { "dock.conf", NULL, "dock", "enabled", TRUE };
+ static const Key K_D_SIZE = { "dock.conf", NULL, "dock", "size", 48 };
++static const Key K_D_POS = { "dock.conf", NULL, "dock", "position", 0 };
++static const Key K_D_HIDE = { "dock.conf", NULL, "dock", "autohide", 0 };
++static GtkWidget *g_dock_hide;
++
++/* [dock] position: "left" or "bottom" (default) */
++static gboolean dock_left(void) {
++    char *user;
++    GKeyFile *kf = key_open(&K_D_POS, &user);
++    char *v = g_key_file_get_string(kf, "dock", "position", NULL);
++    gboolean left = v && !g_ascii_strcasecmp(g_strstrip(v), "left");
++    g_free(v);
++    g_key_file_free(kf);
++    g_free(user);
++    return left;
++}
++
++/* autohide defaults to on at the bottom and off on the left (as the dock) */
++static gboolean dock_autohide(void) {
++    int v = key_get(&K_D_HIDE, -1);
++    return v == -1 ? !dock_left() : v;
++}
++
++static void on_dock_pos(GtkComboBox *c, gpointer u) {
++    (void)u;
++    const char *id = gtk_combo_box_get_active_id(c);
++    if (g_syncing || !id) return;
++    char *user;
++    GKeyFile *kf = key_open(&K_D_POS, &user);
++    g_key_file_set_string(kf, "dock", "position", id);
++    kf_save(kf, user);
++    g_key_file_free(kf);
++    g_free(user);
++    /* the switch shows the new position's default when autohide is unset */
++    g_syncing = TRUE;
++    gtk_switch_set_active(GTK_SWITCH(g_dock_hide), dock_autohide());
++    g_syncing = FALSE;
++}
+ 
+ /* the running dock only reads "enabled" at start: start or stop it */
+ static void on_dock_on(GObject *o, GParamSpec *ps, gpointer u) {
+@@ -1078,7 +1115,17 @@ static void page_dock(void) {
+     GtkWidget *on = gtk_switch_new();
+     gtk_switch_set_active(GTK_SWITCH(on), key_get(&K_D_ON, TRUE));
+     g_signal_connect(on, "notify::active", G_CALLBACK(on_dock_on), NULL);
+-    row(list, _("Show the dock"), _("At the bottom, hidden when a window covers it"), on);
++    row(list, _("Show the dock"), NULL, on);
++    static const char *pos_ids[] = { "bottom", "left", NULL };
++    static const char *pos_names[] = { N_("Bottom"), N_("Left") };
++    GtkWidget *pos = id_combo(pos_ids, pos_names, dock_left() ? "left" : "bottom");
++    g_signal_connect(pos, "changed", G_CALLBACK(on_dock_pos), NULL);
++    row(list, _("Position on screen"), _("Left: the full height, with Show Applications"), pos);
++    g_dock_hide = gtk_switch_new();
++    gtk_switch_set_active(GTK_SWITCH(g_dock_hide), dock_autohide());
++    g_signal_connect(g_dock_hide, "notify::active", G_CALLBACK(on_key_switch), (gpointer)&K_D_HIDE);
++    row(list, _("Auto-hide"), _("Hide the dock when a window covers it. Off: maximized "
++        "windows stop beside the dock"), g_dock_hide);
+     row(list, _("Icon size"), _("In pixels"), key_spin(&K_D_SIZE, 32, 96, 8));
+ 
+     g_fav_list = section(box, _("Favorites"));

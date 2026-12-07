@@ -5,3 +5,4 @@
 0005-dock-default-favorites.patch
 0006-su-sudo-backend.patch
 0007-dm-pam-logind.patch
+0008-dock-left-position.patch
