@@ -1,0 +1,406 @@
+Description: cocon-dm: PAM, logind sessions and the Debian X session
+ Upstream checks passwords against /etc/shadow (SliTaz has no PAM) and
+ starts the session without logind. On Debian that leaves the session
+ without /run/user/UID from logind, without an active logind session
+ (polkit, sound, removable drives) and outside pam_env and pam_limits.
+ .
+ Check logins with PAM (service cocon-dm, and cocon-dm-autologin with
+ no password). Open the PAM session in a separate root worker process,
+ because pam_systemd moves the caller into the new logind session. The
+ worker starts the user's session, waits for it, then closes the PAM
+ session. The PAM environment (XDG_SESSION_ID, XDG_RUNTIME_DIR, locale)
+ is passed to the session.
+ .
+ X11 sessions start through /etc/X11/Xsession when no ~/.xinitrc exists,
+ as with other Debian display managers (~/.xsessionrc, D-Bus activation
+ environment, input methods). Session processes get the default signal
+ dispositions back. The default dm.conf no longer runs the SliTaz
+ "reprise" command at login.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- e/dm/data/dm.conf	2026-12-05 16:33:27.000000000 +0530
++++ f/dm/data/dm.conf	2026-12-07 09:31:14.935867717 +0530
+@@ -1,5 +1,6 @@
+ # /etc/cocon/dm.conf: Cocon login manager (cocon-dm).
+-# Enable it with LOGIN_MANAGER="cocon-dm" in /etc/rcS.conf.
++# Debian: see /usr/share/doc/cocon/README.Debian to make it the
++# display manager (systemd unit cocon-dm.service).
+ 
+ [dm]
+ # X server, display and virtual terminal (vt=0: no vtN argument)
+@@ -17,8 +18,9 @@
+ # Session preselected when no login was remembered yet
+ default-session=cocon
+ 
+-# Command run as root when a session starts (reprise boot counter)
+-session-start=/usr/bin/reprise --mark-good
++# Command run as root when a session starts (SliTaz: reprise boot
++# counter, "/usr/bin/reprise --mark-good"). Empty: none.
++session-start=
+ 
+ poweroff=/sbin/poweroff
+ reboot=/sbin/reboot
+--- e/dm/src/cocon-dm.c	2026-12-05 16:33:27.000000000 +0530
++++ f/dm/src/cocon-dm.c	2026-12-07 09:34:11.443862196 +0530
+@@ -1,8 +1,9 @@
+ /* cocon-dm — simple display manager for SliTaz (replaces slim).
+  *
+  * - One binary, two roles. The daemon (root, started by
+- *   /etc/init.d/cocon-dm) runs the X server, checks passwords against
+- *   /etc/shadow (SliTaz has no PAM) and starts the session as the user.
++ *   /etc/init.d/cocon-dm or cocon-dm.service) runs the X server, checks
++ *   passwords with PAM (Debian; services cocon-dm, cocon-dm-autologin)
++ *   and starts the session as the user in a logind session.
+  *   The greeter (`--greeter`) is the GTK window on that X server: it only
+  *   sends user, session and password over a socket pair and waits for
+  *   "ok" or "fail", so it can later run unprivileged.
+@@ -44,6 +45,7 @@
+ #include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <linux/vt.h>
++#include <security/pam_appl.h>
+ 
+ #define CONF_FILE   "/etc/cocon/dm.conf"
+ #define STATE_DIR   "/var/lib/cocon-dm"
+@@ -52,6 +54,7 @@
+ #define PID_FILE    "/var/run/cocon-dm.pid"
+ #define AUTOLOGGED  "/var/run/cocon-dm.autologged"
+ #define LOG_FILE    "/var/log/cocon-dm.log"
++#define XSESSION    "/etc/X11/Xsession"
+ 
+ /* ---------- config and sessions (shared by both roles) ---------- */
+ 
+@@ -765,6 +768,87 @@
+     return c && !strcmp(c, hash);
+ }
+ 
++/* ---------- PAM (Debian) ----------
++ * Debian logins go through PAM: pam_systemd registers the session with
++ * logind (seat, VT, /run/user/UID, polkit "active" session, device
++ * access), pam_env and pam_limits apply the system settings. The login
++ * is checked here (service cocon-dm, or cocon-dm-autologin with no
++ * password); the session is opened by a worker process, see
++ * session_worker(). */
++
++static pam_handle_t *pamh;
++static const char *pam_pass;
++
++static int pam_conv_cb(int n, const struct pam_message **msg,
++                       struct pam_response **resp, void *data) {
++    (void)data;
++    if (n <= 0 || n > PAM_MAX_NUM_MSG)
++        return PAM_CONV_ERR;
++    struct pam_response *r = calloc(n, sizeof *r);
++    if (!r)
++        return PAM_BUF_ERR;
++    for (int i = 0; i < n; i++) {
++        switch (msg[i]->msg_style) {
++        case PAM_PROMPT_ECHO_OFF:
++            if (pam_pass) {
++                r[i].resp = strdup(pam_pass);
++                break;
++            }
++            /* no password to give */
++            /* fall through */
++        case PAM_PROMPT_ECHO_ON:
++            for (int j = 0; j < i; j++)
++                if (r[j].resp) {
++                    memset(r[j].resp, 0, strlen(r[j].resp));
++                    free(r[j].resp);
++                }
++            free(r);
++            return PAM_CONV_ERR;
++        case PAM_ERROR_MSG:
++        case PAM_TEXT_INFO:
++            fprintf(stderr, "cocon-dm: pam: %s\n", msg[i]->msg ? msg[i]->msg : "");
++            break;
++        }
++    }
++    *resp = r;
++    return PAM_SUCCESS;
++}
++
++static struct pam_conv pam_conversation = { pam_conv_cb, NULL };
++
++static void pam_drop(void) {
++    if (pamh) {
++        pam_end(pamh, PAM_SUCCESS | PAM_DATA_SILENT);
++        pamh = NULL;
++    }
++}
++
++/* Check the login, keep the handle for the session. pass NULL: autologin. */
++static gboolean pam_login(const char *user, const char *pass) {
++    pam_drop();
++    int r = pam_start(pass ? "cocon-dm" : "cocon-dm-autologin", user,
++                      &pam_conversation, &pamh);
++    if (r != PAM_SUCCESS) {
++        fprintf(stderr, "cocon-dm: pam_start failed\n");
++        pamh = NULL;
++        return FALSE;
++    }
++    pam_set_item(pamh, PAM_TTY, conf.display);
++    pam_set_item(pamh, PAM_XDISPLAY, conf.display);
++    pam_pass = pass;
++    r = pam_authenticate(pamh, 0);
++    if (r == PAM_SUCCESS)
++        r = pam_acct_mgmt(pamh, 0);
++    pam_pass = NULL;
++    if (r != PAM_SUCCESS) {
++        fprintf(stderr, "cocon-dm: pam: %s: %s\n", user, pam_strerror(pamh, r));
++        pam_end(pamh, r);
++        pamh = NULL;
++        return FALSE;
++    }
++    return TRUE;
++}
++
+ /* Live system: / is the initramfs (rootfs or tmpfs), as in cocon-welcome */
+ static gboolean is_live(void) {
+     char *buf = NULL;
+@@ -839,7 +923,7 @@
+     while (!action && (cmd = read_line(io))) {
+         if (!strcmp(cmd, "login")) {
+             char *u = read_line(io), *s = read_line(io), *pw = read_line(io);
+-            if (u && s && pw && check_password(u, pw)) {
++            if (u && s && pw && pam_login(u, pw)) {
+                 fputs("ok\n", io);
+                 *user = u;
+                 *sid = s;
+@@ -870,7 +954,8 @@
+ }
+ 
+ /* Child side of a session: become the user and set a clean env. */
+-static void become_user(struct passwd *pw, Session *s, const char *rundir) {
++static void become_user(struct passwd *pw, Session *s, const char *rundir,
++                        char **penv) {
+     setsid();
+     if (initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid)
+         || setuid(pw->pw_uid)) {
+@@ -891,6 +976,9 @@
+     char vt[8];
+     g_snprintf(vt, sizeof vt, "%d", conf.vt);
+     setenv("XDG_VTNR", vt, 1);
++    /* PAM's: XDG_SESSION_ID, XDG_RUNTIME_DIR, pam_env settings, LANG */
++    for (int i = 0; penv && penv[i]; i++)
++        putenv(penv[i]);
+     if (chdir(pw->pw_dir))
+         (void)!chdir("/");
+     /* session output, like ~/.xsession-errors */
+@@ -916,6 +1004,82 @@
+     return d;
+ }
+ 
++/* Session worker: a root process of its own opens the PAM session
++ * (pam_systemd moves the caller into the new logind session, which must
++ * not be the daemon), starts the user's session as its child, waits for
++ * it, then closes the PAM session. SIGTERM from the daemon ends it. */
++typedef void (*SessionChild)(struct passwd *pw, Session *s, const char *rundir,
++                             char **penv);
++static pid_t worker_child;
++
++static void worker_term(int sig) {
++    (void)sig;
++    if (worker_child > 0)
++        kill(-worker_child, SIGTERM);
++}
++
++static pid_t session_worker(struct passwd *pw, Session *s, const char *rundir,
++                            const char *tty, SessionChild child) {
++    pid_t w = fork();
++    if (w != 0)
++        return w;
++    setpgid(0, 0);              /* the daemon's kill(-pid) reaches us */
++    signal(SIGTERM, worker_term);
++    signal(SIGINT, worker_term);
++    signal(SIGUSR1, SIG_IGN);
++    char **penv = NULL;
++    gboolean opened = FALSE;
++    if (pamh) {
++        char vt[24];
++        g_snprintf(vt, sizeof vt, "XDG_VTNR=%d", conf.vt);
++        char *desk = g_strdup_printf("XDG_SESSION_DESKTOP=%s", strchr(s->id, '/') + 1);
++        pam_set_item(pamh, PAM_TTY, tty);
++        pam_putenv(pamh, s->wayland ? "XDG_SESSION_TYPE=wayland" : "XDG_SESSION_TYPE=x11");
++        pam_putenv(pamh, "XDG_SESSION_CLASS=user");
++        if (conf.vt > 0) {      /* logind wants a VT for a seat0 session */
++            pam_putenv(pamh, "XDG_SEAT=seat0");
++            pam_putenv(pamh, vt);
++        }
++        pam_putenv(pamh, desk);
++        g_free(desk);
++        int r = pam_setcred(pamh, PAM_ESTABLISH_CRED);
++        if (r == PAM_SUCCESS)
++            r = pam_open_session(pamh, 0);
++        if (r != PAM_SUCCESS) {
++            logmsg("pam: cannot open the session of %s: %s", pw->pw_name,
++                   pam_strerror(pamh, r));
++            pam_setcred(pamh, PAM_DELETE_CRED);
++            pam_end(pamh, r);
++            _exit(1);
++        }
++        opened = TRUE;
++        pam_setcred(pamh, PAM_REINITIALIZE_CRED);
++        penv = pam_getenvlist(pamh);
++    }
++    worker_child = fork();
++    if (worker_child == 0) {
++        /* ignored signals stay ignored across exec: give the session
++         * the defaults (the daemon ignores SIGPIPE) */
++        signal(SIGTERM, SIG_DFL);
++        signal(SIGINT, SIG_DFL);
++        signal(SIGUSR1, SIG_DFL);
++        signal(SIGPIPE, SIG_DFL);
++        child(pw, s, rundir, penv);
++        _exit(127);
++    }
++    if (worker_child > 0)
++        while (waitpid(worker_child, NULL, 0) < 0 && errno == EINTR)
++            ;
++    if (worker_child > 0)
++        kill(-worker_child, SIGTERM);   /* leftovers of the session group */
++    if (opened) {
++        pam_close_session(pamh, 0);
++        pam_setcred(pamh, PAM_DELETE_CRED);
++        pam_end(pamh, PAM_SUCCESS);
++    }
++    _exit(0);
++}
++
+ static void session_hook(void) {
+     if (conf.session_start)
+         g_spawn_command_line_async(conf.session_start, NULL);
+@@ -940,28 +1104,55 @@
+     sess_pid = 0;
+ }
+ 
++static void x11_child(struct passwd *pw, Session *s, const char *rundir,
++                      char **penv) {
++    become_user(pw, s, rundir, penv);
++    char *xa = g_build_filename(pw->pw_dir, ".Xauthority", NULL);
++    setenv("DISPLAY", conf.display, 1);
++    setenv("XAUTHORITY", xa, 1);
++    xauth_add(xa);
++    char *xinitrc = g_build_filename(pw->pw_dir, ".xinitrc", NULL);
++    if (g_file_test(xinitrc, G_FILE_TEST_EXISTS))
++        execl("/bin/sh", "sh", "-l", xinitrc, s->exec, NULL);
++    /* Debian: the system X session script (~/.xsessionrc, D-Bus and
++     * systemd user environment, input methods, ssh-agent) */
++    if (g_file_test(XSESSION, G_FILE_TEST_IS_EXECUTABLE))
++        execl(XSESSION, XSESSION, s->exec, NULL);
++    char *cmd = g_strdup_printf("exec %s", s->exec);
++    execl("/bin/sh", "sh", "-l", "-c", cmd, NULL);
++}
++
+ static void run_x11(struct passwd *pw, Session *s) {
+     char *rundir = runtime_dir(pw);
+     session_hook();
+-    sess_pid = fork();
+-    if (sess_pid == 0) {
+-        become_user(pw, s, rundir);
+-        char *xa = g_build_filename(pw->pw_dir, ".Xauthority", NULL);
+-        setenv("DISPLAY", conf.display, 1);
+-        setenv("XAUTHORITY", xa, 1);
+-        xauth_add(xa);
+-        char *xinitrc = g_build_filename(pw->pw_dir, ".xinitrc", NULL);
+-        if (g_file_test(xinitrc, G_FILE_TEST_EXISTS))
+-            execl("/bin/sh", "sh", "-l", xinitrc, s->exec, NULL);
+-        char *cmd = g_strdup_printf("exec %s", s->exec);
+-        execl("/bin/sh", "sh", "-l", "-c", cmd, NULL);
+-        _exit(127);
+-    }
++    sess_pid = session_worker(pw, s, rundir, conf.display, x11_child);
+     logmsg("x11 session %s for %s, pid %d", s->id, pw->pw_name, sess_pid);
+     wait_session(TRUE);
+     g_free(rundir);
+ }
+ 
++static void wayland_child(struct passwd *pw, Session *s, const char *rundir,
++                          char **penv) {
++    char tty[32];
++    g_snprintf(tty, sizeof tty, "/dev/tty%d", conf.vt);
++    setsid();
++    int fd = open(tty, O_RDWR);
++    if (fd >= 0) {
++        ioctl(fd, TIOCSCTTY, 1);
++        ioctl(fd, VT_ACTIVATE, conf.vt);
++        ioctl(fd, VT_WAITACTIVE, conf.vt);
++        dup2(fd, 0);
++        close(fd);
++    }
++    become_user(pw, s, rundir, penv);
++    /* /etc/profile sets DISPLAY=:0.0 when unset: a Wayland session
++     * must not see it, toolkits would try X first */
++    char *cmd = g_find_program_in_path("dbus-run-session")
++        ? g_strdup_printf("unset DISPLAY; exec dbus-run-session %s", s->exec)
++        : g_strdup_printf("unset DISPLAY; exec %s", s->exec);
++    execl("/bin/sh", "sh", "-l", "-c", cmd, NULL);
++}
++
+ static void run_wayland(struct passwd *pw, Session *s) {
+     char *rundir = runtime_dir(pw);
+     char *tty = g_strdup_printf("/dev/tty%d", conf.vt);
+@@ -980,26 +1171,7 @@
+     if (chown(tty, pw->pw_uid, pw->pw_gid))
+         logmsg("cannot chown %s", tty);
+     session_hook();
+-    sess_pid = fork();
+-    if (sess_pid == 0) {
+-        setsid();
+-        int fd = open(tty, O_RDWR);
+-        if (fd >= 0) {
+-            ioctl(fd, TIOCSCTTY, 1);
+-            ioctl(fd, VT_ACTIVATE, conf.vt);
+-            ioctl(fd, VT_WAITACTIVE, conf.vt);
+-            dup2(fd, 0);
+-            close(fd);
+-        }
+-        become_user(pw, s, rundir);
+-        /* /etc/profile sets DISPLAY=:0.0 when unset: a Wayland session
+-         * must not see it, toolkits would try X first */
+-        char *cmd = g_find_program_in_path("dbus-run-session")
+-            ? g_strdup_printf("unset DISPLAY; exec dbus-run-session %s", s->exec)
+-            : g_strdup_printf("unset DISPLAY; exec %s", s->exec);
+-        execl("/bin/sh", "sh", "-l", "-c", cmd, NULL);
+-        _exit(127);
+-    }
++    sess_pid = session_worker(pw, s, rundir, tty, wayland_child);
+     logmsg("wayland session %s for %s, pid %d", s->id, pw->pw_name, sess_pid);
+     wait_session(FALSE);
+     struct group *gr = getgrnam("tty");
+@@ -1065,7 +1237,14 @@
+                                          : state_get("session");
+             if (!sid)
+                 sid = g_strdup(conf.default_session);
+-            action = g_strdup("login");
++            if (pam_login(user, NULL)) {
++                action = g_strdup("login");
++            } else {
++                logmsg("autologin of %s refused", user);
++                g_clear_pointer(&user, g_free);
++                g_clear_pointer(&sid, g_free);
++                action = run_greeter(&user, &sid);
++            }
+         } else {
+             action = run_greeter(&user, &sid);
+         }
+@@ -1109,6 +1288,7 @@
+             logmsg("unknown user %s", user);
+             stop_x();
+         }
++        pam_drop();             /* the worker closed the session */
+         g_free(user);
+         g_free(sid);
+         g_free(action);
+--- e/dm/src/Makefile	2026-12-05 16:33:27.000000000 +0530
++++ f/dm/src/Makefile	2026-12-07 09:25:37.911878259 +0530
+@@ -7,7 +7,7 @@
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+ CFLAGS  += $(shell pkg-config --cflags gtk+-3.0)
+-LIBS    := $(shell pkg-config --libs gtk+-3.0) -lcrypt
++LIBS    := $(shell pkg-config --libs gtk+-3.0) -lcrypt -lpam
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin

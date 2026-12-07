@@ -1,0 +1,142 @@
+Description: Support libinput touchpads in the input preferences
+ Upstream only drives synaptics touchpads through synclient. Debian
+ uses the libinput Xorg driver, so the Touchpad section never showed up
+ in Preferences and tap to click stayed off (the libinput default).
+ .
+ Find libinput touchpads with xinput (devices that have the
+ "libinput Tapping Enabled" property) and set tapping and natural
+ scrolling on them. Tap to click is on unless the user turns it off,
+ as in most desktops; natural scrolling follows the driver until set.
+ The synaptics path is unchanged.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- b/prefs/src/cocon-prefs.c	2026-12-07 09:09:18.079908909 +0530
++++ c/prefs/src/cocon-prefs.c	2026-12-07 09:09:54.455907771 +0530
+@@ -1326,27 +1326,120 @@
+     return v;
+ }
+ 
+-static gboolean touchpad_present(void) {
++static gboolean synaptics_present(void) {
+     return have("synclient") && syn_get("TapButton1") >= 0;
+ }
+ 
+-/* the user's choice, else what the driver does now */
++/* libinput touchpads (the default Xorg driver on Debian), set with
++ * xinput: a touchpad is a device that has the tapping property. */
++#define LI_TAP "libinput Tapping Enabled"
++#define LI_NATURAL "libinput Natural Scrolling Enabled"
++
++static char *xinput_out(const char *a1, const char *a2) {
++    char *out = NULL;
++    const char *argv[] = { "xinput", a1, a2, NULL };
++    if (!g_spawn_sync(NULL, (char **)argv, NULL,
++                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
++                      NULL, NULL, &out, NULL, NULL, NULL)) {
++        g_free(out);
++        return NULL;
++    }
++    return out;
++}
++
++/* value of `prop` in `xinput list-props` output, -1 if absent */
++static int li_prop(const char *props, const char *prop) {
++    int v = -1;
++    size_t n = strlen(prop);
++    char **lines = g_strsplit(props, "\n", -1);
++    for (int i = 0; lines[i] && v < 0; i++) {
++        char *l = g_strstrip(lines[i]);
++        if (!strncmp(l, prop, n) && !strncmp(l + n, " (", 2)) {
++            char *c = strchr(l + n, ':');
++            if (c) v = atoi(c + 1);
++        }
++    }
++    g_strfreev(lines);
++    return v;
++}
++
++/* device ids of the libinput touchpads, looked up once */
++static GPtrArray *li_touchpads(void) {
++    static GPtrArray *ids;
++    if (ids) return ids;
++    ids = g_ptr_array_new_with_free_func(g_free);
++    if (!have("xinput")) return ids;
++    char *out = xinput_out("list", "--id-only");
++    char **lines = g_strsplit(out ? out : "", "\n", -1);
++    for (int i = 0; lines[i]; i++) {
++        char *id = g_strstrip(lines[i]);
++        if (!*id) continue;
++        char *props = xinput_out("list-props", id);
++        if (props && li_prop(props, LI_TAP) >= 0)
++            g_ptr_array_add(ids, g_strdup(id));
++        g_free(props);
++    }
++    g_strfreev(lines);
++    g_free(out);
++    return ids;
++}
++
++/* value of `prop` on the first libinput touchpad, -1 if none */
++static int li_get(const char *prop) {
++    GPtrArray *ids = li_touchpads();
++    if (!ids->len) return -1;
++    char *props = xinput_out("list-props", g_ptr_array_index(ids, 0));
++    int v = props ? li_prop(props, prop) : -1;
++    g_free(props);
++    return v;
++}
++
++static void li_set(const char *prop, gboolean on) {
++    GPtrArray *ids = li_touchpads();
++    for (guint i = 0; i < ids->len; i++) {
++        const char *argv[] = { "xinput", "set-prop", g_ptr_array_index(ids, i),
++                               prop, on ? "1" : "0", NULL };
++        g_spawn_sync(NULL, (char **)argv, NULL,
++                     G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL
++                     | G_SPAWN_STDERR_TO_DEV_NULL,
++                     NULL, NULL, NULL, NULL, NULL, NULL);
++    }
++}
++
++static gboolean libinput_present(void) {
++    return !synaptics_present() && li_touchpads()->len > 0;
++}
++
++static gboolean touchpad_present(void) {
++    return synaptics_present() || libinput_present();
++}
++
++/* the user's choice, else what the driver does now; on libinput, tap
++ * to click is on until turned off (the driver default is off) */
+ static gboolean touch_tap(void) {
+-    return key_get(&K_T_TAP, 2) == 2 ? syn_get("TapButton1") > 0 : key_get(&K_T_TAP, TRUE);
++    if (key_get(&K_T_TAP, 2) != 2) return key_get(&K_T_TAP, TRUE);
++    return libinput_present() ? TRUE : syn_get("TapButton1") > 0;
+ }
+ 
+ static gboolean touch_natural(void) {
+-    return key_get(&K_T_NATURAL, 2) == 2 ? syn_get("VertScrollDelta") < 0
+-                                         : key_get(&K_T_NATURAL, TRUE);
++    if (key_get(&K_T_NATURAL, 2) != 2) return key_get(&K_T_NATURAL, TRUE);
++    return libinput_present() ? li_get(LI_NATURAL) > 0 : syn_get("VertScrollDelta") < 0;
+ }
+ 
+-/* only once set here: an untouched touchpad keeps the Xorg setup */
++/* only once set here: an untouched touchpad keeps the Xorg setup
++ * (libinput: except tap to click, on by default) */
+ static void apply_touchpad(void) {
+     char *path = user_conf("desktop.conf");
+     GKeyFile *kf = kf_open(path, NULL);
+     gboolean set = g_key_file_has_group(kf, "touchpad");
+     g_key_file_free(kf);
+     g_free(path);
++    if (libinput_present()) {
++        li_set(LI_TAP, touch_tap());
++        if (key_get(&K_T_NATURAL, 2) != 2)
++            li_set(LI_NATURAL, touch_natural());
++        return;
++    }
+     if (!set || !touchpad_present()) return;
+     gboolean tap = touch_tap(), nat = touch_natural();
+     int v = abs(syn_get("VertScrollDelta")), h = abs(syn_get("HorizScrollDelta"));

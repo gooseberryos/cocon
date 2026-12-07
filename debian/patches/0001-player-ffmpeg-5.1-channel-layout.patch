@@ -1,0 +1,59 @@
+Description: Port cocon-player to the FFmpeg 5.1+ channel layout API
+ FFmpeg 5.1 deprecated AVFrame.channel_layout, AVFrame.channels,
+ av_get_default_channel_layout() and swr_alloc_set_opts(); FFmpeg 7
+ removed them. Use AVChannelLayout and swr_alloc_set_opts2() when
+ available, and keep the old code for older FFmpeg (SliTaz ffmpeg-lite).
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/player/src/cocon-player.c	Sat Dec 05 20:03:27 2026 +0900
++++ b/player/src/cocon-player.c	Mon Dec 07 08:26:57 2026 +0530
+@@ -463,23 +463,48 @@
+                 continue;
+             }
+ 
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
++            /* FFmpeg 5.1+ channel layout API */
++            AVChannelLayout in_ch;
++            if (f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC)
++                av_channel_layout_default(&in_ch, f->ch_layout.nb_channels);
++            else
++                av_channel_layout_copy(&in_ch, &f->ch_layout);
++            int64_t layout = in_ch.order == AV_CHANNEL_ORDER_NATIVE ?
++                (int64_t)in_ch.u.mask : -(int64_t)in_ch.nb_channels;
++#else
+             int64_t layout = f->channel_layout ? (int64_t)f->channel_layout :
+                 av_get_default_channel_layout(f->channels);
++#endif
+             if (!swr || layout != in_layout || f->format != in_fmt ||
+                 f->sample_rate != in_rate) {
+                 swr_free(&swr);
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
++                AVChannelLayout out_ch = AV_CHANNEL_LAYOUT_STEREO;
++                if (swr_alloc_set_opts2(&swr, &out_ch, AV_SAMPLE_FMT_S16,
++                                        OUT_RATE, &in_ch, f->format,
++                                        f->sample_rate, 0, NULL) < 0)
++                    swr = NULL;
++#else
+                 swr = swr_alloc_set_opts(NULL, AV_CH_LAYOUT_STEREO,
+                                          AV_SAMPLE_FMT_S16, OUT_RATE, layout,
+                                          f->format, f->sample_rate, 0, NULL);
++#endif
+                 if (!swr || swr_init(swr) < 0) {
+                     swr_free(&swr);
+                     av_frame_unref(f);
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
++                    av_channel_layout_uninit(&in_ch);
++#endif
+                     continue;
+                 }
+                 in_layout = layout;
+                 in_fmt = f->format;
+                 in_rate = f->sample_rate;
+             }
++#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
++            av_channel_layout_uninit(&in_ch);
++#endif
+             int max = swr_get_out_samples(swr, f->nb_samples);
+             if (max * 4 > out_cap) {
+                 av_free(out);

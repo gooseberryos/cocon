@@ -1,0 +1,12 @@
+cocon for Debian
+----------------
+
+Upstream publishes no release tarballs, only a Mercurial repository.
+The orig tarball is made from a fixed revision with make-source.sh
+(outside this directory):
+
+  hg clone https://hg.slitaz.org/cocon
+  ./make-source.sh ~/Development/cocon
+
+The upstream version 0~hgYYYYMMDD.rNNN names the date and the local
+revision number of the changeset; the changelog entry gives its hash.

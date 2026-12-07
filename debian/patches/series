@@ -1,0 +1,7 @@
+0001-player-ffmpeg-5.1-channel-layout.patch
+0002-desktop-entries-scope-to-cocon.patch
+0003-debian-terminal.patch
+0004-prefs-libinput-touchpad.patch
+0005-dock-default-favorites.patch
+0006-su-sudo-backend.patch
+0007-dm-pam-logind.patch

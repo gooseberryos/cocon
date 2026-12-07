@@ -1,0 +1,28 @@
+Description: Keep Cocon-only desktop entries out of other desktops
+ The welcome autostart entry had no OnlyShowIn key, so it started in
+ GNOME and other sessions too. The logout and quick-settings launchers
+ only make sense inside the Cocon session, so hide them elsewhere.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/ctrl/data/cocon-ctrl.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/ctrl/data/cocon-ctrl.desktop	2026-12-07 08:35:15.111972814 +0530
+@@ -13,3 +13,4 @@
+ Exec=cocon-ctrl --toggle
+ Icon=cocon-ctrl
+ Categories=Settings;
++NotShowIn=GNOME;KDE;XFCE;
+--- a/logout/data/cocon-logout.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/logout/data/cocon-logout.desktop	2026-12-07 08:35:15.107972814 +0530
+@@ -15,3 +15,4 @@
+ Exec=cocon-logout
+ Icon=cocon-logout
+ Categories=System;
++NotShowIn=GNOME;KDE;XFCE;
+--- a/welcome/data/cocon-welcome-autostart.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/welcome/data/cocon-welcome-autostart.desktop	2026-12-07 08:35:15.103972814 +0530
+@@ -9,3 +9,4 @@
+ Exec=cocon-welcome --autostart
+ Icon=cocon-welcome
+ NoDisplay=true
++OnlyShowIn=Cocon;

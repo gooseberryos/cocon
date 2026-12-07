@@ -1,0 +1,66 @@
+#!/usr/bin/make -f
+
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+include /usr/share/dpkg/pkg-info.mk
+include /usr/share/dpkg/buildflags.mk
+
+# Every Cocon tool. cocon-dm is installed but not enabled (README.Debian).
+TOOLS := ctrl dash dm dock edit files image lock logout mon panel player prefs remote shot su welcome
+
+# Upstream compiles and links in one step and does not read LDFLAGS,
+# so pass the link flags with CFLAGS. CFLAGS goes through the
+# environment: upstream sets it with ?= then appends the pkg-config
+# flags with +=, which a command-line CFLAGS would override.
+# FFMPEG_PC= uses the system FFmpeg.
+export CFLAGS := $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -Wall
+MAKE_ARGS := CC="$(CC)" \
+	PREFIX=/usr \
+	VERSION="$(DEB_VERSION_UPSTREAM)" \
+	FFMPEG_PC=
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	set -e; for t in $(TOOLS); do \
+		$(MAKE) -C $$t/src $(MAKE_ARGS); \
+		$(MAKE) -C $$t/po; \
+	done
+	$(MAKE) -C session $(MAKE_ARGS)
+
+override_dh_auto_install:
+	set -e; for t in $(TOOLS); do \
+		$(MAKE) -C $$t/src install $(MAKE_ARGS) DESTDIR=$(CURDIR)/debian/cocon; \
+		$(MAKE) -C $$t/po install PREFIX=/usr DESTDIR=$(CURDIR)/debian/cocon; \
+	done
+	$(MAKE) -C session install $(MAKE_ARGS) DESTDIR=$(CURDIR)/debian/cocon
+	$(MAKE) -C icons install PREFIX=/usr DESTDIR=$(CURDIR)/debian/cocon
+	# Wallpapers (cocon-wallpapers on SliTaz): Files, Ctrl and Prefs use them
+	install -d $(CURDIR)/debian/cocon/usr/share/cocon/wallpapers
+	install -m644 wallpapers/*.jpg $(CURDIR)/debian/cocon/usr/share/cocon/wallpapers/
+	# SliTaz init script (rc.functions): Debian uses cocon-dm.service
+	rm -f $(CURDIR)/debian/cocon/etc/init.d/cocon-dm
+	rmdir --ignore-fail-on-non-empty $(CURDIR)/debian/cocon/etc/init.d
+
+override_dh_installpam:
+	dh_installpam --name=cocon-dm
+	dh_installpam --name=cocon-dm-autologin
+
+override_dh_installsystemd:
+	dh_installsystemd --name=cocon-dm --no-enable --no-start
+
+# cocon-lock reads the user's hash in /etc/shadow, then drops root for
+# good: it must stay setuid root (dh_fixperms clears the bit).
+override_dh_fixperms:
+	dh_fixperms
+	chmod 4755 $(CURDIR)/debian/cocon/usr/bin/cocon-lock
+
+override_dh_auto_clean:
+	set -e; for t in $(TOOLS); do \
+		$(MAKE) -C $$t/src clean || true; \
+		rm -f $$t/po/*.mo; \
+	done
+	$(MAKE) -C session clean || true
+
+override_dh_auto_test:

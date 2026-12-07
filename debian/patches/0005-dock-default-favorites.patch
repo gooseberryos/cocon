@@ -1,0 +1,229 @@
+Description: Default dock favorites for Debian: files, terminal, browser, trash
+ The package favorites named SliTaz apps. Ship Cocon Files, the
+ terminal, the web browser and the trash instead.
+ .
+ The terminal and browser differ between systems, so two ids in a
+ favorites file now stand for apps picked at run time by cocon-dock and
+ cocon-dash: x-cocon-terminal.desktop (the first known terminal shown
+ in Cocon) and x-cocon-web-browser.desktop (the default handler of
+ https, else the first browser shown). GNOME Terminal is OnlyShowIn=GNOME;Unity, so Cocon had no
+ terminal in its menu or dock: a new launcher, cocon-terminal.desktop,
+ runs x-terminal-emulator and is used when no other terminal is shown.
+ The trash is a new launcher, cocon-trash.desktop, that opens trash:///
+ in Cocon Files.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- c/dash/src/cocon-dash.c	2026-12-07 09:09:18.075908909 +0530
++++ d/dash/src/cocon-dash.c	2026-12-07 10:33:46.107750378 +0530
+@@ -168,6 +168,52 @@
+     return g_build_filename(g_get_user_config_dir(), "cocon", "favorites", NULL);
+ }
+ 
++/* Debian: two ids in a favorites file stand for apps picked at run
++ * time, "x-cocon-terminal.desktop" (the first terminal shown in this
++ * desktop, else cocon-terminal.desktop, x-terminal-emulator: GNOME
++ * Terminal is OnlyShowIn=GNOME) and "x-cocon-web-browser.desktop" (the
++ * default web browser, else the first one shown). Returns the real id (new string), a copy of any
++ * other id, NULL if none matches. */
++static char *fav_resolve(const char *id) {
++    if (!strcmp(id, "x-cocon-web-browser.desktop")) {
++        GAppInfo *ai = g_app_info_get_default_for_uri_scheme("https");
++        if (!ai)
++            ai = g_app_info_get_default_for_uri_scheme("http");
++        if (!ai) {
++            /* no default set yet (fresh system): the first browser shown */
++            GList *all = g_app_info_get_all_for_type("x-scheme-handler/https");
++            for (GList *l = all; l && !ai; l = l->next)
++                if (g_app_info_should_show(l->data))
++                    ai = g_object_ref(l->data);
++            g_list_free_full(all, g_object_unref);
++        }
++        char *r = ai && g_app_info_get_id(ai) ? g_strdup(g_app_info_get_id(ai)) : NULL;
++        if (ai)
++            g_object_unref(ai);
++        return r;
++    }
++    if (!strcmp(id, "x-cocon-terminal.desktop")) {
++        static const char *terms[] = {
++            "org.gnome.Terminal.desktop", "org.gnome.Console.desktop",
++            "org.gnome.Ptyxis.desktop", "xfce4-terminal.desktop",
++            "org.kde.konsole.desktop", "mate-terminal.desktop",
++            "lxterminal.desktop", "qterminal.desktop",
++            "com.gexperts.Tilix.desktop", "terminator.desktop",
++            "sakura.desktop", NULL
++        };
++        for (int i = 0; terms[i]; i++) {
++            GDesktopAppInfo *a = g_desktop_app_info_new(terms[i]);
++            gboolean shown = a && g_app_info_should_show(G_APP_INFO(a));
++            if (a)
++                g_object_unref(a);
++            if (shown)
++                return g_strdup(terms[i]);
++        }
++        return g_strdup("cocon-terminal.desktop");
++    }
++    return g_strdup(id);
++}
++
+ /* Reload the set from the user file, else /etc/xdg/cocon/favorites (the
+  * flavor's or the admin's, no package ships it), else the package default
+  * /usr/share/cocon/favorites (cocon-dock). None = built-in defaults. */
+@@ -208,10 +254,10 @@
+         g_strstrip(lines[i]);
+         if (!lines[i][0] || lines[i][0] == '#') continue;
+         char *base = g_path_get_basename(lines[i]);
+-        if (g_str_has_suffix(base, ".desktop"))
+-            g_hash_table_add(g_favs, base);
+-        else
+-            g_free(base);
++        char *real = g_str_has_suffix(base, ".desktop") ? fav_resolve(base) : NULL;
++        g_free(base);
++        if (real)
++            g_hash_table_add(g_favs, real);
+     }
+     g_strfreev(lines);
+ }
+--- c/dock/data/favorites	2026-12-07 09:09:18.079908909 +0530
++++ d/dock/data/favorites	2026-12-07 10:00:33.819812698 +0530
+@@ -1,13 +1,14 @@
+ # Package default favorites for cocon-dock and cocon-dash: one desktop-id
+-# per line, top = leftmost. Apps not installed are not shown: both
+-# browsers are listed, each flavor has one.
++# per line, top = leftmost. Apps not installed are not shown.
++# Debian: x-cocon-terminal.desktop is the first terminal shown in Cocon
++# (else cocon-terminal.desktop, the x-terminal-emulator alternative),
++# x-cocon-web-browser.desktop the default web browser, cocon-trash.desktop
++# opens the trash in Cocon Files.
+ #
+ # Read order: ~/.config/cocon/favorites (the user, written on the first
+ # change), then /etc/xdg/cocon/favorites (a flavor, a custom ISO or the
+ # admin: no package ships it, updates never touch it), then this file.
+-org.gnome.Terminal.desktop
+ cocon-files.desktop
+-firefox-esr.desktop
+-firefox.desktop
+-tazhelper.desktop
+-filature-report.desktop
++x-cocon-terminal.desktop
++x-cocon-web-browser.desktop
++cocon-trash.desktop
+--- c/dock/src/cocon-dock.c	2026-12-07 09:09:18.075908909 +0530
++++ d/dock/src/cocon-dock.c	2026-12-07 10:33:46.107750378 +0530
+@@ -105,6 +105,52 @@
+     return g_build_filename(g_get_user_config_dir(), "cocon", "dock.conf", NULL);
+ }
+ 
++/* Debian: two ids in a favorites file stand for apps picked at run
++ * time, "x-cocon-terminal.desktop" (the first terminal shown in this
++ * desktop, else cocon-terminal.desktop, x-terminal-emulator: GNOME
++ * Terminal is OnlyShowIn=GNOME) and "x-cocon-web-browser.desktop" (the
++ * default web browser, else the first one shown). Returns the real id (new string), a copy of any
++ * other id, NULL if none matches. */
++static char *fav_resolve(const char *id) {
++    if (!strcmp(id, "x-cocon-web-browser.desktop")) {
++        GAppInfo *ai = g_app_info_get_default_for_uri_scheme("https");
++        if (!ai)
++            ai = g_app_info_get_default_for_uri_scheme("http");
++        if (!ai) {
++            /* no default set yet (fresh system): the first browser shown */
++            GList *all = g_app_info_get_all_for_type("x-scheme-handler/https");
++            for (GList *l = all; l && !ai; l = l->next)
++                if (g_app_info_should_show(l->data))
++                    ai = g_object_ref(l->data);
++            g_list_free_full(all, g_object_unref);
++        }
++        char *r = ai && g_app_info_get_id(ai) ? g_strdup(g_app_info_get_id(ai)) : NULL;
++        if (ai)
++            g_object_unref(ai);
++        return r;
++    }
++    if (!strcmp(id, "x-cocon-terminal.desktop")) {
++        static const char *terms[] = {
++            "org.gnome.Terminal.desktop", "org.gnome.Console.desktop",
++            "org.gnome.Ptyxis.desktop", "xfce4-terminal.desktop",
++            "org.kde.konsole.desktop", "mate-terminal.desktop",
++            "lxterminal.desktop", "qterminal.desktop",
++            "com.gexperts.Tilix.desktop", "terminator.desktop",
++            "sakura.desktop", NULL
++        };
++        for (int i = 0; terms[i]; i++) {
++            GDesktopAppInfo *a = g_desktop_app_info_new(terms[i]);
++            gboolean shown = a && g_app_info_should_show(G_APP_INFO(a));
++            if (a)
++                g_object_unref(a);
++            if (shown)
++                return g_strdup(terms[i]);
++        }
++        return g_strdup("cocon-terminal.desktop");
++    }
++    return g_strdup(id);
++}
++
+ /* Ordered desktop-ids (dedup, "#" comments + blanks skipped) from the user
+  * file, else /etc/xdg/cocon/favorites (the flavor's or the admin's, no
+  * package ships it: updates never overwrite it), else the package default
+@@ -137,6 +183,10 @@
+         if (!lines[i][0] || lines[i][0] == '#') continue;
+         char *base = g_path_get_basename(lines[i]); /* tolerate full paths */
+         if (!g_str_has_suffix(base, ".desktop")) { g_free(base); continue; }
++        char *real = fav_resolve(base);
++        g_free(base);
++        if (!real) continue;
++        base = real;
+         if (!g_hash_table_contains(seen, base)) {
+             g_hash_table_add(seen, g_strdup(base));
+             g_ptr_array_add(ids, base);
+--- c/files/data/cocon-terminal.desktop	1970-01-01 05:30:00.000000000 +0530
++++ d/files/data/cocon-terminal.desktop	2026-12-07 10:00:33.819812698 +0530
+@@ -0,0 +1,14 @@
++[Desktop Entry]
++Type=Application
++Name=Terminal
++Name[fr]=Terminal
++Name[de]=Terminal
++Comment=Use the command line
++Comment[fr]=Utiliser la ligne de commande
++Comment[de]=Die Befehlszeile verwenden
++Exec=x-terminal-emulator
++Icon=cocon-terminal
++Categories=System;TerminalEmulator;
++Keywords=shell;prompt;command;commandline;
++OnlyShowIn=Cocon;
++StartupNotify=true
+--- c/files/data/cocon-trash.desktop	1970-01-01 05:30:00.000000000 +0530
++++ d/files/data/cocon-trash.desktop	2026-12-07 09:22:42.559883744 +0530
+@@ -0,0 +1,13 @@
++[Desktop Entry]
++Type=Application
++Name=Trash
++Name[fr]=Corbeille
++Name[de]=Papierkorb
++Comment=Open the trash in Cocon Files
++Comment[fr]=Ouvrir la corbeille dans Cocon Files
++Comment[de]=Den Papierkorb in Cocon Files öffnen
++Exec=cocon-files trash:///
++Icon=user-trash
++Categories=Utility;
++OnlyShowIn=Cocon;
++StartupNotify=true
+--- c/files/src/Makefile	2026-12-05 16:33:27.000000000 +0530
++++ d/files/src/Makefile	2026-12-07 10:00:33.823812698 +0530
+@@ -30,6 +30,8 @@
+ install: cocon-files
+ 	install -Dm755 cocon-files $(DESTDIR)$(BINDIR)/cocon-files
+ 	install -Dm644 ../data/cocon-files.desktop $(DESTDIR)$(DATADIR)/applications/cocon-files.desktop
++	install -Dm644 ../data/cocon-trash.desktop $(DESTDIR)$(DATADIR)/applications/cocon-trash.desktop
++	install -Dm644 ../data/cocon-terminal.desktop $(DESTDIR)$(DATADIR)/applications/cocon-terminal.desktop
+ 	install -Dm644 ../data/cocon-files-desktop.desktop $(DESTDIR)/etc/xdg/autostart/cocon-files-desktop.desktop
+ 	install -Dm644 ../data/icons/hicolor/scalable/apps/cocon-files.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/cocon-files.svg
+ 	for s in 22 24 32 48; do \
+@@ -39,6 +41,8 @@
+ uninstall:
+ 	rm -f $(DESTDIR)$(BINDIR)/cocon-files \
+ 		$(DESTDIR)$(DATADIR)/applications/cocon-files.desktop \
++		$(DESTDIR)$(DATADIR)/applications/cocon-trash.desktop \
++		$(DESTDIR)$(DATADIR)/applications/cocon-terminal.desktop \
+ 		$(DESTDIR)/etc/xdg/autostart/cocon-files-desktop.desktop \
+ 		$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/cocon-files.svg \
+ 		$(DESTDIR)$(LOCALEDIR)/*/LC_MESSAGES/cocon-files.mo

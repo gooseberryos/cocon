@@ -1,0 +1,39 @@
+cocon (0~hg20261205.r232-3) unstable; urgency=medium
+
+  * Ship every Cocon tool: add cocon-dm, cocon-su and cocon-lock (setuid
+    root), the wallpapers and the HTML guide.
+  * d/patches: cocon-dm checks logins with PAM, opens logind sessions
+    from a worker process and starts X sessions through /etc/X11/Xsession.
+    New PAM services cocon-dm and cocon-dm-autologin, systemd unit
+    cocon-dm.service (installed, not enabled; see README.Debian).
+  * d/patches: cocon-su falls back to sudo when doas is missing.
+  * d/patches: default dock favorites are Files, the terminal, the default
+    web browser and a new Trash launcher; a Terminal launcher
+    (x-terminal-emulator) because GNOME Terminal is hidden outside GNOME.
+    The browser is the default one, else the first one installed.
+
+ -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 09:32:13 +0530
+
+cocon (0~hg20261205.r232-2) unstable; urgency=medium
+
+  * d/patches: open terminals with x-terminal-emulator instead of the
+    SliTaz "terminal" wrapper, and use Debian desktop ids (GNOME Terminal,
+    Firefox) in the default favorites.
+  * d/patches: support libinput touchpads (tap to click, natural
+    scrolling) in cocon-prefs through xinput; tap to click on by default.
+  * d/control: Recommend xinput, a terminal emulator and lxpolkit
+    (Openbox has no polkit agent, so pkexec could not ask for a
+    password; the gnome-shell agent only runs inside GNOME).
+  * d/rules: pass CFLAGS through the environment so the pkg-config
+    flags of the upstream Makefiles are kept.
+
+ -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 09:10:19 +0530
+
+cocon (0~hg20261205.r232-1) unstable; urgency=medium
+
+  * Initial unofficial Debian package of Cocon hg r232 (379f01866f2f).
+  * d/patches: port cocon-player to the FFmpeg 5.1+ channel layout API.
+  * d/patches: scope Cocon-only desktop entries to the Cocon session.
+  * Not shipped: cocon-dm, cocon-su, cocon-lock.
+
+ -- Niyas C <2451833+niyasc@users.noreply.github.com>  Mon, 07 Dec 2026 08:40:00 +0530

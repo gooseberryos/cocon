@@ -1,0 +1,6 @@
+build/
+stage/
+dist/
+*.deb
+*.buildinfo
+*.changes

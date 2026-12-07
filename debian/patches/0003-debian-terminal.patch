@@ -1,0 +1,127 @@
+Description: Use the Debian terminal and app ids instead of SliTaz ones
+ Upstream opens terminals through the SliTaz `terminal` wrapper, which
+ does not exist on Debian, so "Open Terminal Here" in the file manager,
+ the remote tool, the mixer button of the quick settings and the welcome
+ screen all failed with "no terminal". Use x-terminal-emulator, which
+ the alternatives system points at the installed terminal.
+ .
+ The default dock and app menu favorites named SliTaz desktop ids
+ (tazterm, firefox-official, toile), so no terminal or browser showed
+ up. Use the GNOME Terminal and Firefox ids shipped by Debian. The
+ Ctrl+Alt+T fallback in the Openbox setup used sakura; use
+ x-terminal-emulator too.
+Forwarded: not-needed
+Last-Update: 2026-12-07
+---
+--- a/ctrl/src/cocon-ctrl.c	2026-12-05 16:33:27.000000000 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-07 09:09:18.075908909 +0530
+@@ -2045,7 +2045,7 @@
+  * the SliTaz `terminal` wrapper (TERMINAL= in applications.conf, tazterm
+  * by default), xterm as a fallback. */
+ static void open_in_terminal(const char *cmd) {
+-    char *prog = g_find_program_in_path("terminal");
++    char *prog = g_find_program_in_path("x-terminal-emulator");
+     if (!prog)
+         prog = g_find_program_in_path("xterm");
+     if (prog) {
+--- a/dash/src/cocon-dash.c	2026-12-05 16:33:27.000000000 +0530
++++ b/dash/src/cocon-dash.c	2026-12-07 09:09:18.075908909 +0530
+@@ -173,8 +173,8 @@
+  * /usr/share/cocon/favorites (cocon-dock). None = built-in defaults. */
+ static void fav_reload(void) {
+     static const char *defs[] = {
+-        "tazterm.desktop", "cocon-files.desktop", "firefox-official.desktop",
+-        "toile.desktop", "tazhelper.desktop", "filature-report.desktop", NULL
++        "org.gnome.Terminal.desktop", "cocon-files.desktop", "firefox-esr.desktop",
++        "firefox.desktop", "tazhelper.desktop", "filature-report.desktop", NULL
+     };
+     if (!g_favs)
+         g_favs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+--- a/dock/data/favorites	2026-12-05 16:33:27.000000000 +0530
++++ b/dock/data/favorites	2026-12-07 09:09:18.079908909 +0530
+@@ -5,9 +5,9 @@
+ # Read order: ~/.config/cocon/favorites (the user, written on the first
+ # change), then /etc/xdg/cocon/favorites (a flavor, a custom ISO or the
+ # admin: no package ships it, updates never touch it), then this file.
+-tazterm.desktop
++org.gnome.Terminal.desktop
+ cocon-files.desktop
+-firefox-official.desktop
+-toile.desktop
++firefox-esr.desktop
++firefox.desktop
+ tazhelper.desktop
+ filature-report.desktop
+--- a/dock/src/cocon-dock.c	2026-12-05 16:33:27.000000000 +0530
++++ b/dock/src/cocon-dock.c	2026-12-07 09:09:18.075908909 +0530
+@@ -63,10 +63,10 @@
+  * data/favorites). In-memory only: the user file is written on the first
+  * change. Both browsers: each flavor has one, a missing app is not shown. */
+ static const char *DEFAULT_FAVS[] = {
+-    "tazterm.desktop",
++    "org.gnome.Terminal.desktop",
+     "cocon-files.desktop",
+-    "firefox-official.desktop",
+-    "toile.desktop",
++    "firefox-esr.desktop",
++    "firefox.desktop",
+     "tazhelper.desktop",
+     "filature-report.desktop",
+     NULL
+--- a/files/src/cocon-files.c	2026-12-05 16:33:27.000000000 +0530
++++ b/files/src/cocon-files.c	2026-12-07 09:09:18.071908909 +0530
+@@ -252,7 +252,7 @@
+     cfg.sidebar = CLAMP(cfg.sidebar, 120, 400);
+     if (!cfg.terminal || !*cfg.terminal) {
+         g_free(cfg.terminal);
+-        cfg.terminal = g_strdup("terminal");
++        cfg.terminal = g_strdup("x-terminal-emulator");
+     }
+     g_key_file_free(kf);
+     g_free(p);
+--- a/prefs/src/cocon-prefs.c	2026-12-05 16:33:27.000000000 +0530
++++ b/prefs/src/cocon-prefs.c	2026-12-07 09:09:18.079908909 +0530
+@@ -811,8 +811,8 @@
+  * /usr/share/cocon/favorites (package), else the built-in list. Ids of
+  * apps not installed stay in the file, not shown. */
+ static const char *DOCK_FAVS[] = {
+-    "tazterm.desktop", "cocon-files.desktop", "firefox-official.desktop",
+-    "toile.desktop", "tazhelper.desktop", "filature-report.desktop", NULL
++    "org.gnome.Terminal.desktop", "cocon-files.desktop", "firefox-esr.desktop",
++    "firefox.desktop", "tazhelper.desktop", "filature-report.desktop", NULL
+ };
+ #define FAV_ICON 24
+ static GtkWidget *g_fav_list, *g_fav_cands, *g_fav_search;
+--- a/remote/src/cocon-remote.c	2026-12-05 16:33:27.000000000 +0530
++++ b/remote/src/cocon-remote.c	2026-12-07 09:09:18.071908909 +0530
+@@ -253,7 +253,7 @@
+     g_free(p);
+     if (!t || !*t) {
+         g_free(t);
+-        t = g_strdup("terminal");
++        t = g_strdup("x-terminal-emulator");
+     }
+     return t;
+ }
+--- a/session/cocon-setup	2026-12-05 16:33:27.000000000 +0530
++++ b/session/cocon-setup	2026-12-07 09:09:18.079908909 +0530
+@@ -113,7 +113,7 @@
+           <enabled>true</enabled>
+           <name>Terminal</name>
+         </startupnotify>
+-        <command>sh -c 'case "$XDG_CURRENT_DESKTOP" in Cocon) command -v tazterm &gt;/dev/null &amp;&amp; exec tazterm ;; esac; exec sakura'</command>
++        <command>sh -c 'case "$XDG_CURRENT_DESKTOP" in Cocon) command -v tazterm &gt;/dev/null &amp;&amp; exec tazterm ;; esac; exec x-terminal-emulator'</command>
+       </action>
+     </keybind>
+ EOT
+--- a/welcome/src/cocon-welcome.c	2026-12-05 16:33:27.000000000 +0530
++++ b/welcome/src/cocon-welcome.c	2026-12-07 09:09:18.075908909 +0530
+@@ -68,7 +68,7 @@
+       "cocon-install", "tazbox su tazinst-gtk", "tazinst-gtk", TRUE },
+     { N_("Terminal"),
+       N_("The command line, su for admin tasks"),
+-      "cocon-terminal", "terminal", "terminal", FALSE },
++      "cocon-terminal", "x-terminal-emulator", "x-terminal-emulator", FALSE },
+     { N_("Report a problem"),
+       N_("Something broken? Tell us in two clicks"),
+       "filature-report", "filature-report-gtk", "filature-report-gtk", FALSE },

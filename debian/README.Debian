@@ -1,0 +1,44 @@
+Cocon for Debian
+================
+
+This is an unofficial build of Cocon, the SliTaz desktop. It adds the
+"Cocon Desktop" X11 session to the login screen of any display manager.
+
+Debian changes
+--------------
+
+ * Terminals open with x-terminal-emulator (update-alternatives).
+ * Default dock favorites: Cocon Files, the terminal, the default web
+   browser and the trash. In ~/.config/cocon/favorites,
+   x-cocon-terminal.desktop and x-cocon-web-browser.desktop stand for
+   the installed terminal and the default browser.
+ * Touchpads using the libinput driver are set from Preferences
+   (tap to click is on by default).
+ * cocon-su asks for your own password through sudo when doas is not
+   installed.
+ * cocon-dm checks logins with PAM (/etc/pam.d/cocon-dm) and registers
+   sessions with systemd-logind.
+ * Install lxpolkit (recommended): Openbox has no polkit agent, so
+   pkexec and other admin prompts need one.
+
+Using cocon-dm as the display manager
+-------------------------------------
+
+The package installs cocon-dm but does not enable it. To switch from
+GDM (replace gdm3 with your current display manager):
+
+  echo /usr/bin/cocon-dm | sudo tee /etc/X11/default-display-manager
+  sudo systemctl disable gdm3
+  sudo systemctl enable cocon-dm
+  sudo reboot
+
+To go back:
+
+  echo /usr/sbin/gdm3 | sudo tee /etc/X11/default-display-manager
+  sudo systemctl disable cocon-dm
+  sudo systemctl enable gdm3
+  sudo reboot
+
+If the graphical login fails, log in on a text console (Ctrl+Alt+F3)
+and run the "go back" commands. cocon-dm logs to the journal:
+journalctl -u cocon-dm. Settings are in /etc/cocon/dm.conf.

@@ -1,0 +1,141 @@
+Description: cocon-su: use sudo when doas is missing or refuses
+ Debian systems give admin rights through sudo, and the root account is
+ often locked, so the su fallback could not work. Try doas, then sudo,
+ then su. sudo asks for the user's own password, like doas. sudo asks
+ again after a wrong password: the run is stopped and the dialog says
+ the password was wrong, as with doas. A user who is not in sudoers
+ falls back to su.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- d/su/src/cocon-su.c	2026-12-05 16:33:27.000000000 +0530
++++ e/su/src/cocon-su.c	2026-12-07 09:23:23.007882479 +0530
+@@ -5,7 +5,8 @@
+  *   and the tty, new for each run), or none for `nopass` rules
+  *   (cocon-ctrl-helper).
+  * - doas says no (not an admin, no doas.conf) or is not installed:
+- *   busybox `su -c`, root password, like tazbox su.
++ *   sudo (Debian), the admin's own password too, then `su -c` with the
++ *   root password, like tazbox su.
+  * - Nothing is stored: the password goes from the entry to the backend's
+  *   pty (doas and su read it from a tty) and is wiped. cocon-su is not
+  *   setuid, doas/su do all the privileged work.
+@@ -36,7 +37,7 @@
+ #define TRIES 3
+ #define LOG_MAX 4096            /* backend output kept to read its errors */
+ 
+-enum { BK_DOAS, BK_SU };
++enum { BK_DOAS, BK_SUDO, BK_SU };
+ enum { R_DONE, R_AUTHFAIL, R_DENIED, R_CANCEL };
+ 
+ static gboolean g_gtk;
+@@ -210,15 +211,15 @@
+     g_free(args);
+     g_free(prog);
+ 
+-    /* doas asks the admin's own password, su the root one: say which */
+-    if (bk == BK_DOAS)
++    /* doas and sudo ask the admin's own password, su the root one */
++    if (bk != BK_SU)
+         m = g_markup_printf_escaped(_("Type the password of <b>your account</b> (%s)."),
+             g_get_user_name());
+     else
+         m = g_strdup(_("Type the password of the <b>root</b> account "
+             "(system administrator), not yours."));
+     if (is_live()) {
+-        char *live = bk == BK_DOAS
++        char *live = bk != BK_SU
+             ? g_markup_printf_escaped(_("Live system: the password is <b>%s</b>."),
+                                       g_get_user_name())
+             : g_markup_printf_escaped(_("Live system: the root password is <b>%s</b>."),
+@@ -239,7 +240,7 @@
+     ui.entry = gtk_entry_new();
+     gtk_entry_set_visibility(GTK_ENTRY(ui.entry), FALSE);
+     gtk_entry_set_input_purpose(GTK_ENTRY(ui.entry), GTK_INPUT_PURPOSE_PASSWORD);
+-    if (bk == BK_DOAS) {
++    if (bk != BK_SU) {
+         m = g_strdup_printf(_("Password of %s"), g_get_user_name());
+         gtk_entry_set_placeholder_text(GTK_ENTRY(ui.entry), m);
+         g_free(m);
+@@ -316,8 +317,15 @@
+      * rules match it). */
+     gboolean mk = g_getenv("WAYLAND_DISPLAY") &&
+         !g_file_test(ROOT_RUNDIR, G_FILE_TEST_IS_DIR);
+-    if (bk == BK_DOAS) {
+-        g_ptr_array_add(a, g_strdup("doas"));
++    if (bk != BK_SU) {
++        if (bk == BK_SUDO) {
++            /* a fixed prompt that is_prompt() knows */
++            g_ptr_array_add(a, g_strdup("sudo"));
++            g_ptr_array_add(a, g_strdup("-p"));
++            g_ptr_array_add(a, g_strdup("Password: "));
++        } else {
++            g_ptr_array_add(a, g_strdup("doas"));
++        }
+         g_ptr_array_add(a, g_strdup("--"));
+         if (mk) {
+             g_ptr_array_add(a, g_strdup("/bin/sh"));
+@@ -449,6 +457,13 @@
+                 else if (tail->len < 256)
+                     g_string_append_c(tail, buf[i]);
+             }
++            /* sudo asks again after a wrong password: one try per run,
++             * as with doas, so the dialog can say it was wrong */
++            if (asked && bk == BK_SUDO && is_prompt(tail->str)) {
++                kill(pid, SIGTERM);
++                res = R_AUTHFAIL;
++                break;
++            }
+             if (!asked && is_prompt(tail->str)) {
+                 asked = TRUE;
+                 g_string_truncate(tail, 0);
+@@ -496,6 +511,9 @@
+         else if (code == 1 && !asked && !streamed && bk == BK_DOAS
+                 && strstr(log->str, "doas: "))
+             res = R_DENIED;     /* not permitted, no or bad doas.conf */
++        else if (code == 1 && bk == BK_SUDO && (strstr(log->str, "sudoers")
++                || strstr(log->str, "not allowed to")))
++            res = R_DENIED;     /* not an admin in /etc/sudoers */
+         else if (!asked && !streamed)
+             out(pre->str, pre->len);
+     }
+@@ -537,24 +555,33 @@
+     sigaction(SIGHUP, &sa, NULL);
+ 
+     char *doas = g_find_program_in_path("doas");
+-    int bk = doas ? BK_DOAS : BK_SU;
++    char *sudo = g_find_program_in_path("sudo");
++    int bk = doas ? BK_DOAS : sudo ? BK_SUDO : BK_SU;
+     g_free(doas);
+     const char *err = NULL;
+     for (int i = 0; i < TRIES; i++) {
+         int r = run(bk, cmd, err);
+         if (g_term)
+             return 128 + g_term;
+-        if (r == R_DENIED && bk == BK_DOAS) {
++        if (r == R_DENIED && bk != BK_SU) {
++            int next = bk == BK_DOAS && sudo ? BK_SUDO : BK_SU;
+             if (dbg())
+-                g_printerr("cocon-su: doas refused, trying su\n");
+-            bk = BK_SU;
++                g_printerr("cocon-su: %s refused, trying %s\n",
++                           bk == BK_DOAS ? "doas" : "sudo",
++                           next == BK_SUDO ? "sudo" : "su");
++            bk = next;
++            err = NULL;
+             i--;                /* not a password try */
+             continue;
+         }
+-        if (r == R_CANCEL)
++        if (r == R_CANCEL) {
++            g_free(sudo);
+             return 1;
+-        if (r == R_DONE)
++        }
++        if (r == R_DONE) {
++            g_free(sudo);
+             return g_status;
++        }
+         err = _("Wrong password, try again.");
+     }
+     return 1;
