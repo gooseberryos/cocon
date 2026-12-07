@@ -1,0 +1,206 @@
+Description: cocon-panel, cocon-dock: dark style in light mode too
+ GNOME Shell keeps its top bar and dash dark whatever the application
+ theme. Cocon's panel and dock take their colours from the GTK theme, so
+ in light mode they are light.
+ .
+ New keys: [panel] style= and background=, [dock] style=, background=
+ and opacity=. style=dark sets gtk-application-prefer-dark-theme in the
+ panel and dock processes only, so the bar, its popups (calendar,
+ notifications, menus) and the dock use the theme's dark variant
+ (gtk-dark.css) while applications stay light; an application value
+ wins over XSETTINGS, and a theme change still reloads. background=
+ replaces the theme's background colour, opacity= the dock's alpha
+ (0.92 before, seen only with a compositor). Without the keys nothing
+ changes. The panel reads these keys from the system file when the
+ user's panel.conf lacks them, so saving panel settings keeps the look.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/panel/README.md
++++ b/panel/README.md
+@@ -144,12 +144,18 @@
+ 
+ `~/.config/cocon/panel.conf`, else `/etc/xdg/cocon/panel.conf`, reloaded
+ live (`GFileMonitor`), GKeyFile format like the other tools (comments on
+-their own line: GKeyFile has no trailing comments). Defaults:
++their own line: GKeyFile has no trailing comments). `style` and `background` are read
++key by key: a user file without them keeps the system values. Defaults:
+ 
+ ```ini
+ [panel]
+ # 24 to 48 pixels
+ height=30
++# theme = colours of the GTK theme; dark = its dark variant
++# (gtk-dark.css) in light mode too, for the bar and its popups
++style=theme
++# fixed bar colour (#rrggbb), empty = the theme's background
++background=
+ 
+ [clock]
+ # short date before the time
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -123,6 +123,11 @@
+ static GdkRGBA         g_fgc = { 0.93, 0.93, 0.93, 1.0 };     /* theme fg */
+ static GdkRGBA         g_bgc = { 0.08, 0.09, 0.10, 1.0 };     /* theme bg */
+ static GFileMonitor   *g_conf_mon[2];
++/* [panel] style=dark: dark bar and popups in light mode too (as GNOME
++ * Shell); background= a fixed bar colour instead of the theme's */
++static gboolean        g_dark;
++static GdkRGBA         g_bar_bg;
++static gboolean        g_bar_bg_set;
+ 
+ static Display *g_xdpy;
+ static Window   g_root;
+@@ -149,6 +154,20 @@
+     return g_build_filename(g_get_user_config_dir(), "cocon", "panel.conf", NULL);
+ }
+ 
++/* [panel] key from the user's panel.conf, else from SYS_CONF: the
++ * look keys hold even when the user's file was written before them */
++static char *panel_key(GKeyFile *user, const char *key) {
++    char *v = g_key_file_get_string(user, "panel", key, NULL);
++    if (!v) {
++        GKeyFile *sys = g_key_file_new();
++        if (g_key_file_load_from_file(sys, SYS_CONF, G_KEY_FILE_NONE, NULL))
++            v = g_key_file_get_string(sys, "panel", key, NULL);
++        g_key_file_free(sys);
++    }
++    if (v) g_strstrip(v);
++    return v;
++}
++
+ static void config_load(void) {
+     GKeyFile *kf = g_key_file_new();
+     char *path = user_conf();
+@@ -172,6 +191,12 @@
+     g_cfg.all_desktops = kf_bool(kf, "windows", "all-desktops", FALSE);
+     g_cfg.notify_enabled = kf_bool(kf, "notify", "enabled", TRUE);
+     g_cfg.notify_timeout = CLAMP(kf_int(kf, "notify", "timeout", 5), 1, 60);
++    char *style = panel_key(kf, "style");
++    g_dark = style && !g_ascii_strcasecmp(style, "dark");
++    g_free(style);
++    char *bg = panel_key(kf, "background");
++    g_bar_bg_set = bg && *bg && gdk_rgba_parse(&g_bar_bg, bg);
++    g_free(bg);
+     g_key_file_free(kf);
+ }
+ 
+@@ -3483,12 +3508,21 @@
+ 
+ static gboolean theme_css(gpointer u) {
+     (void)u;
++    /* the theme's dark variant (gtk-dark.css) for this process only;
++     * an application value wins over XSETTINGS */
++    GtkSettings *set = gtk_settings_get_default();
++    gboolean pd = FALSE;
++    g_object_get(set, "gtk-application-prefer-dark-theme", &pd, NULL);
++    if (pd != g_dark)
++        g_object_set(set, "gtk-application-prefer-dark-theme", g_dark, NULL);
+     GtkWidget *probe = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+     GtkStyleContext *ctx = gtk_widget_get_style_context(probe);
+     GdkRGBA bg, fg, ac;
+     theme_rgba(ctx, "bg_color", "#14161a", &bg);
+     theme_rgba(ctx, "fg_color", "#eeeeee", &fg);
+     theme_rgba(ctx, "selected_bg_color", "#e8762b", &ac);
++    if (g_bar_bg_set)
++        bg = g_bar_bg;
+     g_accent = ac;
+     g_fgc = fg;
+     g_bgc = bg;
+@@ -3568,6 +3602,9 @@
+     theme_css(NULL);
+     g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+                      G_CALLBACK(on_theme_changed), NULL);
++    g_signal_connect(gtk_settings_get_default(),
++                     "notify::gtk-application-prefer-dark-theme",
++                     G_CALLBACK(on_theme_changed), NULL);
+     g_signal_connect_swapped(gtk_icon_theme_get_default(), "changed",
+                              G_CALLBACK(flat_reload), NULL);
+ }
+@@ -3576,6 +3613,7 @@
+ 
+ static void reload(void) {
+     config_load();
++    theme_css(NULL);
+     rebuild_later();
+ }
+ 
+--- a/dock/README.md
++++ b/dock/README.md
+@@ -93,6 +93,12 @@
+ below the panel (from `_NET_WORKAREA`), with square corners and a Show
+ Applications button at the foot that runs `cocon-dash --toggle`.
+ 
++Look: `[dock] style=dark` uses the GTK theme's dark variant
++(`gtk-dark.css`) in light mode too, like GNOME Shell's dash (default
++`theme`: the theme's own colours). `background=#rrggbb` replaces the theme's
++background colour and `opacity=` (0.3 to 1, default 0.92) sets its
++translucency, seen only with a compositor.
++
+ Auto-hide: `[dock] autohide=true|false`. Default on at the bottom, off on the
+ left. Off keeps the bar on screen and reserves its edge with
+ `_NET_WM_STRUT_PARTIAL`, so maximized windows stop beside it (it still steps
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -1133,16 +1133,40 @@
+     g_free(n);
+ }
+ 
++/* [dock] style=dark: the theme's dark variant in light mode too (as
++ * GNOME Shell's dash); background= a fixed colour instead of the
++ * theme's; opacity= 0.3-1 (default 0.92), seen only with a compositor */
+ static gboolean dock_theme_css(gpointer data) {
+     (void)data;
++    char *style = config_get("style");
++    gboolean dark = style && !g_ascii_strcasecmp(style, "dark");
++    g_free(style);
++    GtkSettings *set = gtk_settings_get_default();
++    gboolean pd = FALSE;
++    g_object_get(set, "gtk-application-prefer-dark-theme", &pd, NULL);
++    if (pd != dark)     /* an application value wins over XSETTINGS */
++        g_object_set(set, "gtk-application-prefer-dark-theme", dark, NULL);
++
+     GtkStyleContext *ctx = gtk_widget_get_style_context(g_win);
+     GdkRGBA bg, fg;
+     theme_rgba(ctx, "bg_color", "#14161a", &bg);
+     theme_rgba(ctx, "fg_color", "#ffffff", &fg);
++    char *v = config_get("background");
++    if (v && *v) {
++        GdkRGBA c;
++        if (gdk_rgba_parse(&c, v)) bg = c;
++    }
++    g_free(v);
++    double alpha = 0.92;
++    v = config_get("opacity");
++    if (v && *v) alpha = CLAMP(g_ascii_strtod(v, NULL), 0.3, 1.0);
++    g_free(v);
++    char a[G_ASCII_DTOSTR_BUF_SIZE];
++    g_ascii_formatd(a, sizeof a, "%.2f", alpha);
+     char *css = g_strdup_printf(
+-        "#cocon-dock { background: rgba(%d,%d,%d,0.92); border-radius: %dpx; }"
++        "#cocon-dock { background: rgba(%d,%d,%d,%s); border-radius: %dpx; }"
+         "#cocon-dock button:hover { background: rgba(%d,%d,%d,0.12); }",
+-        (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255),
++        (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255), a,
+         g_left ? 0 : CORNER_R,
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+@@ -1245,6 +1269,9 @@
+     dock_theme_css(NULL);
+     g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+         G_CALLBACK(on_theme_changed), NULL);
++    g_signal_connect(gtk_settings_get_default(),
++        "notify::gtk-application-prefer-dark-theme",
++        G_CALLBACK(on_theme_changed), NULL);
+ 
+     /* g_outer: the favorites (g_box) and, left mode, Show Applications
+      * at the far end. Orientation and borders come from dock_layout(). */
+@@ -1323,6 +1350,7 @@
+     if (e == G_FILE_MONITOR_EVENT_CHANGED ||
+         e == G_FILE_MONITOR_EVENT_CREATED ||
+         e == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
++        if (g_theme_css) dock_theme_css(NULL);  /* style, colour, opacity */
+         gboolean left = config_load_left();
+         gboolean ah = config_load_autohide(left);
+         if (left != g_left || ah != g_autohide) {

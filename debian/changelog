@@ -1,3 +1,25 @@
+cocon (0~hg20261205.r232-9) unstable; urgency=medium
+
+  * Add patch 0016: cocon-dm hands the Plymouth boot splash over to the
+    X server (deactivate, X on Plymouth's VT with -background none, quit
+    --retain-splash), so no console or black frame shows between the
+    splash and the greeter.
+  * cocon-dm.service: conflict with getty@tty1.service, the VT of the
+    first X server when the splash runs.
+  * Add patch 0017: [panel] and [dock] style=dark, background= and dock
+    opacity=, a dark top bar and dock in light mode too.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 21:00:00 +0530
+
+cocon (0~hg20261205.r232-8) unstable; urgency=medium
+
+  * Add patch 0012: cocon-gestures, three- and four-finger touchpad
+    swipes (XInput 2.4): left and right switch desktops, up and down show
+    and hide cocon-dash (new options --swipe-up and --swipe-down).
+  * d/control: build-depend on libxi-dev.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 07 Dec 2026 19:45:00 +0530
+
 cocon (0~hg20261205.r232-7) unstable; urgency=medium
 
   * d/rules: do not build or install cocon-welcome. It is the SliTaz

@@ -1,0 +1,152 @@
+Description: cocon-dm: hand the boot splash over to the X server
+ cocon-dm.service conflicts with plymouth-quit.service, like the other
+ display managers, so Plymouth must be told to quit by cocon-dm. It
+ never was: the splash stayed up until it timed out and X started on a
+ display Plymouth still held, which shows as a flash of the text
+ console or a black screen between the splash and the greeter.
+ .
+ When Plymouth runs as the first X server starts, cocon-dm now does
+ what GDM and LightDM do: "plymouth deactivate", X on Plymouth's
+ virtual terminal (the active one; X on vt7 waited for a VT switch that
+ never came and timed out) with "-background none", so the splash image
+ stays on screen, and "plymouth quit --retain-splash" once X is ready.
+ The logind session of a login on that server gets the same VT
+ (XDG_VTNR). If X fails, Plymouth quits without keeping the splash, so
+ the console shows what went wrong. Later X servers (after a logout)
+ use the configured VT as before.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
+@@ -610,6 +610,13 @@
+ /* ---------- daemon ---------- */
+ 
+ static pid_t x_pid, sess_pid;
++static int x_vt;        /* the VT the X server runs on (see start_x) */
++
++/* VT of a new session: the X server's while it runs (Plymouth's VT at
++ * boot), else the configured one (Wayland sessions, after X stops) */
++static int session_vt(void) {
++    return x_pid > 0 && x_vt > 0 ? x_vt : conf.vt;
++}
+ static volatile sig_atomic_t x_ready;
+ static char cookie[33];
+ 
+@@ -677,7 +684,43 @@
+     x_pid = 0;
+ }
+ 
++/* Boot splash hand-over, as GDM and LightDM do it. cocon-dm.service
++ * conflicts with plymouth-quit.service, so Plymouth still shows the
++ * splash when the first X server starts: Plymouth gives up the display
++ * ("deactivate"), X starts on Plymouth's virtual terminal (the active
++ * one: X on another VT waits for a switch Plymouth never allows) with
++ * "-background none" and so keeps the splash image on screen, and once
++ * X is ready Plymouth quits leaving that image in place. The greeter
++ * then maps over it: no text console or black frame in between. */
++#define PLYMOUTH "/bin/plymouth"
++
++static gboolean plymouth_running(void) {
++    if (access(PLYMOUTH, X_OK) != 0)
++        return FALSE;
++    char *argv[] = { PLYMOUTH, "--ping", NULL };
++    return run_wait(argv) == 0;
++}
++
++/* the active virtual terminal (tty1 -> 1), 0 if unknown */
++static int active_vt(void) {
++    char buf[32] = "";
++    FILE *f = fopen("/sys/class/tty/tty0/active", "r");
++    if (!f)
++        return 0;
++    if (!fgets(buf, sizeof buf, f))
++        buf[0] = 0;
++    fclose(f);
++    int n = 0;
++    return sscanf(buf, "tty%d", &n) == 1 && n > 0 ? n : 0;
++}
++
++static void plymouth_cmd(const char *a, const char *b) {
++    char *argv[] = { PLYMOUTH, (char *)a, (char *)b, NULL };
++    run_wait(argv);
++}
++
+ static gboolean start_x(void) {
++    gboolean splash = plymouth_running();
+     unsigned char r[16];
+     int fd = open("/dev/urandom", O_RDONLY);
+     if (fd < 0 || read(fd, r, sizeof r) != sizeof r) {
+@@ -698,7 +741,11 @@
+     GPtrArray *av = g_ptr_array_new();
+     g_ptr_array_add(av, conf.xserver);
+     g_ptr_array_add(av, conf.display);
+-    char *vt = conf.vt > 0 ? g_strdup_printf("vt%d", conf.vt) : NULL;
++    int vtn = conf.vt;
++    if (splash && conf.vt > 0 && active_vt() > 0)
++        vtn = active_vt();
++    x_vt = vtn;
++    char *vt = vtn > 0 ? g_strdup_printf("vt%d", vtn) : NULL;
+     if (vt)
+         g_ptr_array_add(av, vt);
+     g_ptr_array_add(av, "-auth");
+@@ -707,6 +754,10 @@
+      * setxkbmap in .xinitrc, each gave a black screen. Each session gets
+      * a fresh server anyway (X restarts at logout). */
+     g_ptr_array_add(av, "-noreset");
++    if (splash) {
++        g_ptr_array_add(av, "-background");
++        g_ptr_array_add(av, "none");
++    }
+     char **extra = NULL;
+     if (g_shell_parse_argv(conf.xserver_args, NULL, &extra, NULL))
+         for (int i = 0; extra[i]; i++)
+@@ -717,6 +768,8 @@
+      * started with SIGUSR1 ignored */
+     x_ready = 0;
+     signal(SIGUSR1, on_usr1);
++    if (splash)
++        plymouth_cmd("deactivate", NULL);
+     x_pid = fork();
+     if (x_pid == 0) {
+         signal(SIGUSR1, SIG_IGN);
+@@ -738,6 +791,8 @@
+         if (waitpid(x_pid, NULL, WNOHANG) == x_pid) {
+             logmsg("X server exited at start");
+             x_pid = 0;
++            if (splash)     /* back to the console: show what failed */
++                plymouth_cmd("quit", NULL);
+             return FALSE;
+         }
+         usleep(100000);
+@@ -745,8 +800,12 @@
+     if (!x_ready) {
+         logmsg("X server not ready after 15 s");
+         stop_x();
++        if (splash)
++            plymouth_cmd("quit", NULL);
+         return FALSE;
+     }
++    if (splash)
++        plymouth_cmd("quit", "--retain-splash");
+     return TRUE;
+ }
+ 
+@@ -974,7 +1033,7 @@
+     setenv("XDG_SESSION_CLASS", "user", 1);
+     setenv("XDG_SEAT", "seat0", 1);
+     char vt[8];
+-    g_snprintf(vt, sizeof vt, "%d", conf.vt);
++    g_snprintf(vt, sizeof vt, "%d", session_vt());
+     setenv("XDG_VTNR", vt, 1);
+     /* PAM's: XDG_SESSION_ID, XDG_RUNTIME_DIR, pam_env settings, LANG */
+     for (int i = 0; penv && penv[i]; i++)
+@@ -1031,7 +1090,7 @@
+     gboolean opened = FALSE;
+     if (pamh) {
+         char vt[24];
+-        g_snprintf(vt, sizeof vt, "XDG_VTNR=%d", conf.vt);
++        g_snprintf(vt, sizeof vt, "XDG_VTNR=%d", session_vt());
+         char *desk = g_strdup_printf("XDG_SESSION_DESKTOP=%s", strchr(s->id, '/') + 1);
+         pam_set_item(pamh, PAM_TTY, tty);
+         pam_putenv(pamh, s->wayland ? "XDG_SESSION_TYPE=wayland" : "XDG_SESSION_TYPE=x11");

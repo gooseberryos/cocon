@@ -8,3 +8,6 @@
 0008-dock-left-position.patch
 0014-session-compositor.patch
 0015-flavor-themes.patch
+0012-gestures.patch
+0016-dm-plymouth-handover.patch
+0017-panel-dock-dark-style.patch

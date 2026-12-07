@@ -1,8 +1,10 @@
 [Unit]
 Description=Cocon Display Manager
 Documentation=file:///usr/share/doc/cocon/README.Debian
-Conflicts=getty@tty7.service plymouth-quit.service
-After=systemd-user-sessions.service getty@tty7.service plymouth-quit.service systemd-logind.service
+# The first X server runs on Plymouth's VT (tty1) to keep the boot
+# splash on screen until the greeter shows, as GDM does
+Conflicts=getty@tty1.service getty@tty7.service plymouth-quit.service
+After=systemd-user-sessions.service getty@tty1.service getty@tty7.service plymouth-quit.service systemd-logind.service
 
 [Service]
 # Only when cocon-dm is the chosen display manager (see README.Debian)

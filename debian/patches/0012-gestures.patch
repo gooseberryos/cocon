@@ -1,0 +1,263 @@
+Description: cocon-gestures: three-finger touchpad swipes
+ A new tool, cocon-gestures, reads XInput 2.4 swipe gestures (X.Org 21.1
+ and later with the libinput driver) through a passive grab on the root
+ window. Three- or four-finger swipes left and right switch to the next
+ or previous desktop, without wrapping around; swipes up and down run
+ cocon-dash --swipe-up and --swipe-down, which show and hide the dash.
+ Pinch gestures and two-finger scrolling stay with the applications.
+ Started by XDG autostart in the Cocon session.
+Forwarded: no
+Last-Update: 2026-12-07
+---
+--- a/gestures/README.md
++++ b/gestures/README.md
+@@ -0,0 +1,27 @@
++# cocon-gestures
++
++Touchpad swipe gestures for the Cocon session, like GNOME's:
++
++| Swipe (3 or 4 fingers) | Action |
++|---|---|
++| left / right | next / previous desktop (no wrap-around) |
++| up | `cocon-dash --swipe-up`: the overview, then the app grid |
++| down | `cocon-dash --swipe-down`: close the overview or the grid |
++
++It reads XInput 2.4 gesture events, which X.Org 21.1 and later deliver with
++the libinput driver. A passive grab of swipe gestures on the root window
++brings every swipe to it; pinch gestures and two-finger scrolling stay with
++the applications. Without XInput 2.4 it exits quietly.
++
++Started at login by `/etc/xdg/autostart/cocon-gestures.desktop` (Cocon
++session only). `COCON_GESTURES_DEBUG=1 cocon-gestures` prints each gesture.
++
++## Build
++
++```sh
++cd src && make        # needs libx11-dev and libxi-dev
++```
++
++## License
++
++BSD (see ../LICENSE).
+--- a/gestures/data/cocon-gestures.desktop
++++ b/gestures/data/cocon-gestures.desktop
+@@ -0,0 +1,11 @@
++[Desktop Entry]
++Type=Application
++Name=Touchpad Gestures
++Name[fr]=Gestes du pavé tactile
++Comment=Three-finger swipes: switch desktops, open the overview
++Comment[fr]=Balayages à trois doigts : changer de bureau, ouvrir la vue d'ensemble
++Icon=input-touchpad
++Exec=cocon-gestures
++OnlyShowIn=Cocon;
++NoDisplay=true
++X-Cocon-Respawn=true
+--- a/gestures/src/Makefile
++++ b/gestures/src/Makefile
+@@ -0,0 +1,27 @@
++# Makefile for cocon-gestures (see ../README.md).
++#
++# Copyright (C) 2026 Niyas C - BSD License
++
++CC      ?= gcc
++CFLAGS  ?= -O2 -Wall -Wextra
++CFLAGS  += $(shell pkg-config --cflags x11 xi)
++LIBS    := $(shell pkg-config --libs x11 xi) -lm
++
++PREFIX  ?= /usr
++BINDIR  ?= $(PREFIX)/bin
++SYSCONFDIR ?= /etc
++
++all: cocon-gestures
++
++cocon-gestures: cocon-gestures.c
++	$(CC) $(CFLAGS) -o $@ $< $(LIBS)
++
++clean:
++	rm -f cocon-gestures
++
++install: cocon-gestures
++	install -Dm755 cocon-gestures $(DESTDIR)$(BINDIR)/cocon-gestures
++	install -Dm644 ../data/cocon-gestures.desktop \
++		$(DESTDIR)$(SYSCONFDIR)/xdg/autostart/cocon-gestures.desktop
++
++.PHONY: all clean install
+--- a/gestures/src/cocon-gestures.c
++++ b/gestures/src/cocon-gestures.c
+@@ -0,0 +1,138 @@
++/* cocon-gestures - touchpad swipe gestures for the Cocon session.
++ *
++ * Three- and four-finger swipes, read as XInput 2.4 gesture events
++ * (X.Org 21.1 or later with the libinput driver):
++ *   - left / right: the next / previous desktop, without wrapping around
++ *     (the content follows the fingers, as in GNOME);
++ *   - up: `cocon-dash --swipe-up` (the overview, then the app grid);
++ *   - down: `cocon-dash --swipe-down` (closes the overview or the grid).
++ *
++ * A passive grab of swipe gestures on the root window brings every swipe
++ * here, whatever the window under the pointer selects. Pinch gestures and
++ * two-finger scrolling are not touched. Started by XDG autostart; exits
++ * quietly when the X server has no XInput 2.4.
++ *
++ * COCON_GESTURES_DEBUG=1 prints each gesture on stderr.
++ *
++ * Copyright (C) 2026 Niyas C - BSD License
++ */
++#include <X11/Xlib.h>
++#include <X11/Xatom.h>
++#include <X11/extensions/XInput2.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++
++extern char **environ;
++
++/* accumulated movement (pixels, accelerated) that makes a swipe */
++#define SWIPE_MIN 60.0
++
++static int debug;
++
++static long get_cardinal(Display *d, Window root, const char *name, long def) {
++    Atom a = XInternAtom(d, name, False), type;
++    int format;
++    unsigned long n, after;
++    unsigned char *data = NULL;
++    long v = def;
++    if (XGetWindowProperty(d, root, a, 0, 1, False, XA_CARDINAL, &type, &format,
++                           &n, &after, &data) == Success && data) {
++        if (n == 1 && format == 32) v = *(long *)data;
++        XFree(data);
++    }
++    return v;
++}
++
++static void switch_desktop(Display *d, Window root, int step) {
++    long n = get_cardinal(d, root, "_NET_NUMBER_OF_DESKTOPS", 1);
++    long cur = get_cardinal(d, root, "_NET_CURRENT_DESKTOP", 0);
++    long next = cur + step;
++    if (next < 0 || next >= n) return; /* no wrap-around */
++    XEvent e;
++    memset(&e, 0, sizeof e);
++    e.xclient.type = ClientMessage;
++    e.xclient.window = root;
++    e.xclient.message_type = XInternAtom(d, "_NET_CURRENT_DESKTOP", False);
++    e.xclient.format = 32;
++    e.xclient.data.l[0] = next;
++    e.xclient.data.l[1] = CurrentTime;
++    XSendEvent(d, root, False,
++               SubstructureRedirectMask | SubstructureNotifyMask, &e);
++    XFlush(d);
++}
++
++static void run_dash(const char *arg) {
++    char *argv[] = { "cocon-dash", (char *)arg, NULL };
++    pid_t pid;
++    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0)
++        perror("cocon-gestures: cocon-dash");
++}
++
++int main(void) {
++    debug = getenv("COCON_GESTURES_DEBUG") != NULL;
++    signal(SIGCHLD, SIG_IGN); /* no zombies from cocon-dash */
++
++    Display *d = XOpenDisplay(NULL);
++    if (!d) {
++        fprintf(stderr, "cocon-gestures: cannot open the display\n");
++        return 1;
++    }
++    int xi_opcode, ev, err, major = 2, minor = 4;
++    if (!XQueryExtension(d, "XInputExtension", &xi_opcode, &ev, &err) ||
++        XIQueryVersion(d, &major, &minor) != Success ||
++        major < 2 || (major == 2 && minor < 4)) {
++        if (debug) fprintf(stderr, "cocon-gestures: no XInput 2.4\n");
++        return 0;
++    }
++    Window root = DefaultRootWindow(d);
++
++    unsigned char bits[XIMaskLen(XI_LASTEVENT)] = { 0 };
++    XISetMask(bits, XI_GestureSwipeBegin);
++    XISetMask(bits, XI_GestureSwipeUpdate);
++    XISetMask(bits, XI_GestureSwipeEnd);
++    XIEventMask mask = { XIAllMasterDevices, sizeof bits, bits };
++    XIGrabModifiers mods = { XIAnyModifier, 0 };
++    if (XIGrabSwipeGestureBegin(d, XIAllMasterDevices, root, XIGrabModeAsync,
++                                XIGrabModeAsync, False, &mask, 1, &mods) != 0) {
++        fprintf(stderr, "cocon-gestures: cannot grab swipe gestures\n");
++        return 1;
++    }
++    XSync(d, False);
++
++    double dx = 0, dy = 0;
++    for (;;) {
++        XEvent e;
++        XNextEvent(d, &e);
++        if (e.type != GenericEvent || e.xcookie.extension != xi_opcode ||
++            !XGetEventData(d, &e.xcookie))
++            continue;
++        XIGestureSwipeEvent *g = e.xcookie.data;
++        switch (e.xcookie.evtype) {
++        case XI_GestureSwipeBegin:
++            dx = dy = 0;
++            break;
++        case XI_GestureSwipeUpdate:
++            dx += g->delta_x;
++            dy += g->delta_y;
++            break;
++        case XI_GestureSwipeEnd: {
++            int fingers = g->detail;
++            int cancelled = g->flags & XIGestureSwipeEventCancelled;
++            if (debug)
++                fprintf(stderr, "cocon-gestures: %d fingers dx=%.0f dy=%.0f%s\n",
++                        fingers, dx, dy, cancelled ? " (cancelled)" : "");
++            if (cancelled || fingers < 3 || fingers > 4) break;
++            if (fabs(dx) >= fabs(dy) && fabs(dx) >= SWIPE_MIN)
++                switch_desktop(d, root, dx < 0 ? 1 : -1);
++            else if (fabs(dy) > fabs(dx) && fabs(dy) >= SWIPE_MIN)
++                run_dash(dy < 0 ? "--swipe-up" : "--swipe-down");
++            break;
++        }
++        }
++        XFreeEventData(d, &e.xcookie);
++    }
++}
+--- a/dash/README.md
++++ b/dash/README.md
+@@ -48,6 +48,8 @@
+ ./src/cocon-dash --hide     # hide
+ ./src/cocon-dash --daemon   # background + Super key (default via autostart)
+ ./src/cocon-dash --quit     # quit the instance
++./src/cocon-dash --swipe-up    # touchpad swipe up (cocon-gestures): show
++./src/cocon-dash --swipe-down  # touchpad swipe down (cocon-gestures): hide
+ ```
+ 
+ Keys inside the menu: **Super** or **Escape** = close, **Enter** = launch the
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -1228,17 +1228,21 @@
+     (void)u;
+     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
++    gboolean do_swipe_up = FALSE, do_swipe_down = FALSE;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+         else if (!strcmp(argv[i], "--hide")) do_hide = TRUE;
+         else if (!strcmp(argv[i], "--quit") || !strcmp(argv[i], "-q")) do_quit = TRUE;
+         else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
++        /* touchpad swipes from cocon-gestures */
++        else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
++        else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
+     }
+     g_strfreev(argv);
+     if (do_quit) { g_application_quit(app); return 0; }
+-    if (do_hide) dash_hide();
+-    else if (do_show) dash_show();
++    if (do_hide || do_swipe_down) dash_hide();
++    else if (do_show || do_swipe_up) dash_show();
+     else if (do_toggle) dash_toggle();
+     else g_application_activate(app);
+     return 0;
