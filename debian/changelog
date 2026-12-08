@@ -1,3 +1,11 @@
+cocon (0~hg20261205.r232-15) unstable; urgency=medium
+
+  * Patch 0022: cocon-ctrl joins Wi-Fi networks through NetworkManager
+    (nmcli): radio switch, network in use, and a list of the networks in
+    range with the password asked in place.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 20:10:00 +0530
+
 cocon (0~hg20261205.r232-14) unstable; urgency=medium
 
   * Patch 0021: cocon-dash overview of windows and desktops (Super, three

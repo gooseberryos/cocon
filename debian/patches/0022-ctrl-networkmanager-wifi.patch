@@ -1,0 +1,609 @@
+Description: cocon-ctrl: Wi-Fi with NetworkManager, networks listed in place
+ Where NetworkManager runs, the Wi-Fi row goes through nmcli instead of
+ the SliTaz scripts (network.sh, iwconfig, trame-gui), which Debian does
+ not have: the switch turns the Wi-Fi radio on and off, the row shows the
+ network in use and its signal, and Networks… opens the list of the
+ networks in range under the row, strongest first, with a lock for the
+ protected ones and a tick for the one in use.
+ .
+ A click joins a network: a saved one by its connection, an open one at
+ once, a protected one after its password, typed in place. nmcli reads
+ the password on its standard input (--ask), not on its command line,
+ which every user can read. A failed new connection is not kept, nor a
+ saved protected one (its password may have changed), so NetworkManager
+ stops trying it and the next click asks for the password: a wrong WPA
+ password fails like a network out of reach, by a time-out (30 s).
+ Network Settings… opens nm-connection-editor
+ when it is installed (VPN, fixed addresses, enterprise networks).
+ .
+ Without NetworkManager nothing changes.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
+--- a/ctrl/src/cocon-ctrl.c	2026-12-08 14:04:50.409859602 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-08 20:25:59.345144249 +0530
+@@ -367,10 +367,103 @@
+     int qual, qual_max;         /* -1 if unknown */
+ } WifiInfo;
+ 
++/* ---------- Wi-Fi with NetworkManager (nmcli) ----------
++ * Where NetworkManager runs (Debian and others), Wi-Fi goes through
++ * nmcli instead of the SliTaz scripts: the switch is the Wi-Fi radio,
++ * and Networks… opens the list of the networks in range below the row. */
++
++/* Is NetworkManager running? Asked at most every 10 s. */
++static gboolean nm_running(void) {
++    static gint64 checked_at;
++    static gboolean running;
++    gint64 now = g_get_monotonic_time();
++    if (checked_at && now - checked_at < 10 * G_USEC_PER_SEC)
++        return running;
++    checked_at = now;
++    const char *argv[] = { "nmcli", "-t", "-f", "RUNNING", "general", NULL };
++    char *out = run_capture(argv);
++    running = out && g_str_has_prefix(out, "running");
++    g_free(out);
++    return running;
++}
++
++/* The fields of one line of `nmcli -t` output: ':' separates them,
++ * "\:" and "\\" stand for ':' and '\'. Caller frees (g_strfreev). */
++static char **nm_fields(const char *line) {
++    GPtrArray *a = g_ptr_array_new();
++    GString *f = g_string_new(NULL);
++    for (const char *p = line;; p++) {
++        if (*p == '\\' && p[1]) {
++            g_string_append_c(f, *++p);
++        } else if (*p == ':' || !*p) {
++            g_ptr_array_add(a, g_string_free(f, FALSE));
++            if (!*p)
++                break;
++            f = g_string_new(NULL);
++        } else {
++            g_string_append_c(f, *p);
++        }
++    }
++    g_ptr_array_add(a, NULL);
++    return (char **)g_ptr_array_free(a, FALSE);
++}
++
++/* The lines of an nmcli command's output, NULL on error. */
++static char **nm_lines(const char *argv[]) {
++    char *out = run_capture(argv);
++    if (!out)
++        return NULL;
++    char **l = g_strsplit(out, "\n", -1);
++    g_free(out);
++    return l;
++}
++
++static void nm_wifi_info(WifiInfo *w) {
++    const char *dev[] = { "nmcli", "-t", "-f", "DEVICE,TYPE,STATE", "device", NULL };
++    char **lines = nm_lines(dev);
++    gboolean connected = FALSE;
++    for (int i = 0; lines && lines[i] && !w->present; i++) {
++        char **f = nm_fields(lines[i]);
++        if (g_strv_length(f) >= 3 && !strcmp(f[1], "wifi")
++                && strcmp(f[2], "unmanaged")) {
++            w->present = TRUE;
++            g_strlcpy(w->iface, f[0], sizeof w->iface);
++            connected = g_str_has_prefix(f[2], "connected");
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    if (!w->present)
++        return;
++    const char *radio[] = { "nmcli", "-t", "-f", "WIFI", "radio", NULL };
++    char *out = run_capture(radio);
++    w->up = out && g_str_has_prefix(out, "enabled");
++    g_free(out);
++    if (!connected)
++        return;
++    const char *list[] = { "nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL",
++        "device", "wifi", "list", "ifname", w->iface, "--rescan", "no", NULL };
++    lines = nm_lines(list);
++    for (int i = 0; lines && lines[i]; i++) {
++        char **f = nm_fields(lines[i]);
++        if (g_strv_length(f) >= 3 && !strcmp(f[0], "yes")) {
++            g_strlcpy(w->essid, f[1], sizeof w->essid);
++            w->qual = atoi(f[2]);
++            w->qual_max = 100;
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++}
++
+ static WifiInfo wifi_info(void) {
+     WifiInfo w;
+     memset(&w, 0, sizeof w);
+     w.qual = w.qual_max = -1;
++    if (nm_running()) {
++        nm_wifi_info(&w);
++        return w;
++    }
+     w.present = wifi_iface(w.iface, sizeof w.iface);
+     if (!w.present)
+         return w;
+@@ -441,6 +534,10 @@
+ }
+ 
+ static void wifi_set(gboolean on) {
++    if (nm_running()) {
++        run_async(on ? "nmcli radio wifi on" : "nmcli radio wifi off");
++        return;
++    }
+     char ifn[32];
+     if (!wifi_iface(ifn, sizeof ifn))
+         return;
+@@ -1730,12 +1827,423 @@
+         "; lxpanelctl restart 2>/dev/null || true'");
+ }
+ 
++static void ctrl_hide(void);
++
++/* ---------- Wi-Fi network list (NetworkManager) ----------
++ * Below the Wi-Fi row: the networks in range, strongest first, with
++ * their signal, a lock for the protected ones and a tick for the one in
++ * use. A click joins a network; a protected network not joined before
++ * asks for its password in place. nmcli reads the password on its
++ * standard input (--ask), never on its command line, which every user
++ * can read. */
++
++typedef struct {
++    char *ssid;
++    int signal;
++    gboolean secure, in_use, known;
++} NetEntry;
++
++#define NET_MAX 8
++static GtkWidget *g_net_rev, *g_net_list, *g_net_status;
++static GArray *g_nets;          /* NetEntry, the last scan */
++static char *g_net_pw_ssid;     /* the network asking for its password */
++static gboolean g_net_scanning, g_net_connecting;
++static gboolean g_net_searching;  /* the status line says "Searching…" */
++
++static gboolean on_poll_once(gpointer u);
++static void net_scan(void);
++static void net_render(void);
++
++static void net_entry_clear(gpointer p) {
++    g_free(((NetEntry *)p)->ssid);
++}
++
++static void net_status(const char *t) {
++    g_net_searching = FALSE;
++    gtk_label_set_text(GTK_LABEL(g_net_status), t ? t : "");
++    gtk_widget_set_visible(g_net_status, t && *t);
++}
++
++static const char *net_signal_icon(int s) {
++    return s >= 80 ? "network-wireless-signal-excellent-symbolic"
++         : s >= 55 ? "network-wireless-signal-good-symbolic"
++         : s >= 30 ? "network-wireless-signal-ok-symbolic"
++         : s > 5   ? "network-wireless-signal-weak-symbolic"
++         : "network-wireless-signal-none-symbolic";
++}
++
++typedef struct {
++    char *ssid;
++    gboolean secure, known;
++} NetJoin;
++
++static void net_connect_done(GObject *src, GAsyncResult *res, gpointer data) {
++    NetJoin *j = data;
++    char *err = NULL;
++    GError *e = NULL;
++    GSubprocess *sp = G_SUBPROCESS(src);
++    g_subprocess_communicate_utf8_finish(sp, res, NULL, &err, &e);
++    gboolean ok = !e && g_subprocess_get_if_exited(sp)
++        && g_subprocess_get_exit_status(sp) == 0;
++    g_net_connecting = FALSE;
++    DBG("nmcli connect '%s': %s\n", j->ssid, ok ? "ok" : err ? err : "?");
++    if (ok) {
++        g_clear_pointer(&g_net_pw_ssid, g_free);
++        net_status(NULL);
++    } else {
++        /* A failed new connection is not kept, nor a saved protected one
++         * (its password may have changed): NetworkManager stops trying
++         * it, and the next try asks for the password. A wrong WPA
++         * password fails like a network out of reach, by a time-out. */
++        if (!j->known || j->secure) {
++            const char *del[] = { "nmcli", "connection", "delete", "id", j->ssid, NULL };
++            g_free(run_capture(del));
++        }
++        char *t = j->secure
++            ? g_strdup_printf(_("Could not connect to “%s”. Is the password right?"), j->ssid)
++            : g_strdup_printf(_("Could not connect to “%s”"), j->ssid);
++        net_status(t);
++        g_free(t);
++        if (j->secure) {
++            g_free(g_net_pw_ssid);
++            g_net_pw_ssid = g_strdup(j->ssid);
++        }
++    }
++    g_clear_error(&e);
++    g_free(err);
++    g_free(j->ssid);
++    g_free(j);
++    if (g_net_rev && gtk_revealer_get_reveal_child(GTK_REVEALER(g_net_rev))) {
++        net_render();     /* the password row, at once */
++        net_scan();
++    }
++    on_poll_once(NULL);
++}
++
++/* Join `ssid`: a saved connection by name, else a new one (with the
++ * password when given). */
++static void net_connect(const char *ssid, const char *pw, gboolean secure,
++                        gboolean known) {
++    if (g_net_connecting)
++        return;
++    GError *e = NULL;
++    GSubprocess *sp;
++    if (known)
++        sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE
++            | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e,
++            "nmcli", "--wait", "30", "connection", "up", "id", ssid, NULL);
++    else if (pw)
++        sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE
++            | G_SUBPROCESS_FLAGS_STDOUT_SILENCE
++            | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e,
++            "nmcli", "--wait", "30", "--ask", "device", "wifi", "connect",
++            ssid, NULL);
++    else
++        sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE
++            | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e,
++            "nmcli", "--wait", "30", "device", "wifi", "connect", ssid, NULL);
++    if (!sp) {
++        net_status(e ? e->message : NULL);
++        g_clear_error(&e);
++        return;
++    }
++    g_net_connecting = TRUE;
++    char *t = g_strdup_printf(_("Connecting to “%s”…"), ssid);
++    net_status(t);
++    g_free(t);
++    NetJoin *j = g_new0(NetJoin, 1);
++    j->ssid = g_strdup(ssid);
++    j->secure = secure;
++    j->known = known;
++    char *input = pw ? g_strconcat(pw, "\n", NULL) : NULL;
++    g_subprocess_communicate_utf8_async(sp, input, NULL, net_connect_done, j);
++    if (input) {
++        memset(input, 0, strlen(input));
++        g_free(input);
++    }
++    g_object_unref(sp);
++}
++
++static void on_net_pw_go(GtkWidget *w, gpointer entry) {
++    (void)w;
++    const char *pw = gtk_entry_get_text(GTK_ENTRY(entry));
++    if (!g_net_pw_ssid || !*pw)
++        return;
++    net_connect(g_net_pw_ssid, pw, TRUE, FALSE);
++    gtk_entry_set_text(GTK_ENTRY(entry), "");
++}
++
++static void net_render(void);
++
++static void on_net_clicked(GtkButton *b, gpointer u) {
++    (void)u;
++    const NetEntry *n = g_object_get_data(G_OBJECT(b), "net");
++    if (!n || n->in_use || g_net_connecting)
++        return;
++    if (n->known || !n->secure) {
++        net_connect(n->ssid, NULL, n->secure, n->known);
++        return;
++    }
++    gboolean same = g_net_pw_ssid && !strcmp(g_net_pw_ssid, n->ssid);
++    g_free(g_net_pw_ssid);
++    g_net_pw_ssid = same ? NULL : g_strdup(n->ssid);   /* a 2nd click closes it */
++    net_status(NULL);
++    net_render();
++}
++
++/* Password row under the network asking for it. */
++static GtkWidget *net_pw_row(void) {
++    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
++    gtk_widget_set_margin_start(box, 28);
++    GtkWidget *entry = gtk_entry_new();
++    gtk_entry_set_visibility(GTK_ENTRY(entry), FALSE);
++    gtk_entry_set_input_purpose(GTK_ENTRY(entry), GTK_INPUT_PURPOSE_PASSWORD);
++    gtk_entry_set_placeholder_text(GTK_ENTRY(entry), _("Password"));
++    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(entry), GTK_ENTRY_ICON_PRIMARY,
++        "network-wireless-encrypted-symbolic");
++    gtk_box_pack_start(GTK_BOX(box), entry, TRUE, TRUE, 0);
++    GtkWidget *go = gtk_button_new_with_label(_("Connect"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(go),
++        GTK_STYLE_CLASS_SUGGESTED_ACTION);
++    gtk_box_pack_start(GTK_BOX(box), go, FALSE, FALSE, 0);
++    g_signal_connect(entry, "activate", G_CALLBACK(on_net_pw_go), entry);
++    g_signal_connect(go, "clicked", G_CALLBACK(on_net_pw_go), entry);
++    g_object_set_data(G_OBJECT(box), "entry", entry);
++    return box;
++}
++
++static GtkWidget *net_row(const NetEntry *n) {
++    GtkWidget *b = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
++    gtk_style_context_add_class(gtk_widget_get_style_context(b), "netrow");
++    GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
++    gtk_box_pack_start(GTK_BOX(h),
++        gtk_image_new_from_icon_name(net_signal_icon(n->signal),
++            GTK_ICON_SIZE_MENU), FALSE, FALSE, 0);
++    GtkWidget *l = gtk_label_new(n->ssid);
++    gtk_label_set_xalign(GTK_LABEL(l), 0);
++    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
++    gtk_box_pack_start(GTK_BOX(h), l, TRUE, TRUE, 0);
++    if (n->secure)
++        gtk_box_pack_start(GTK_BOX(h),
++            gtk_image_new_from_icon_name("network-wireless-encrypted-symbolic",
++                GTK_ICON_SIZE_MENU), FALSE, FALSE, 0);
++    if (n->in_use)
++        gtk_box_pack_start(GTK_BOX(h),
++            gtk_image_new_from_icon_name("object-select-symbolic",
++                GTK_ICON_SIZE_MENU), FALSE, FALSE, 0);
++    gtk_container_add(GTK_CONTAINER(b), h);
++    gtk_widget_set_tooltip_text(b, n->in_use ? _("Connected")
++        : n->secure && !n->known ? _("Protected: asks for the password")
++        : _("Connect"));
++    g_object_set_data(G_OBJECT(b), "net", (gpointer)n);
++    g_signal_connect(b, "clicked", G_CALLBACK(on_net_clicked), NULL);
++    return b;
++}
++
++static void net_render(void) {
++    GList *kids = gtk_container_get_children(GTK_CONTAINER(g_net_list));
++    for (GList *k = kids; k; k = k->next)
++        gtk_widget_destroy(k->data);
++    g_list_free(kids);
++    GtkWidget *focus = NULL;
++    for (guint i = 0; g_nets && i < g_nets->len; i++) {
++        const NetEntry *n = &g_array_index(g_nets, NetEntry, i);
++        gtk_box_pack_start(GTK_BOX(g_net_list), net_row(n), FALSE, FALSE, 0);
++        if (g_net_pw_ssid && !strcmp(g_net_pw_ssid, n->ssid)) {
++            GtkWidget *pw = net_pw_row();
++            gtk_box_pack_start(GTK_BOX(g_net_list), pw, FALSE, FALSE, 0);
++            focus = g_object_get_data(G_OBJECT(pw), "entry");
++        }
++    }
++    gtk_widget_show_all(g_net_list);
++    if (focus)
++        gtk_widget_grab_focus(focus);
++}
++
++static gint net_cmp(gconstpointer a, gconstpointer b) {
++    const NetEntry *x = a, *y = b;
++    if (x->in_use != y->in_use)
++        return y->in_use - x->in_use;
++    return y->signal - x->signal;
++}
++
++static void net_scan_run(gboolean cached);
++
++static void net_scan_done(GObject *src, GAsyncResult *res, gpointer u) {
++    gboolean cached = GPOINTER_TO_INT(u);
++    char *out = NULL;
++    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, NULL);
++    g_net_scanning = FALSE;
++    /* a password being typed: the rows stay as they are */
++    if (g_net_pw_ssid) {
++        g_free(out);
++        return;
++    }
++    /* saved Wi-Fi connections: joined again without a password */
++    GHashTable *known = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++    const char *con[] = { "nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", NULL };
++    char **cl = nm_lines(con);
++    for (int i = 0; cl && cl[i]; i++) {
++        char **f = nm_fields(cl[i]);
++        if (g_strv_length(f) >= 2 && !strcmp(f[1], "802-11-wireless"))
++            g_hash_table_add(known, g_strdup(f[0]));
++        g_strfreev(f);
++    }
++    g_strfreev(cl);
++    GArray *old = g_nets;
++    g_nets = g_array_new(FALSE, TRUE, sizeof(NetEntry));
++    g_array_set_clear_func(g_nets, net_entry_clear);
++    char **lines = g_strsplit(out ? out : "", "\n", -1);
++    for (int i = 0; lines[i]; i++) {
++        char **f = nm_fields(lines[i]);
++        if (g_strv_length(f) >= 4 && f[1][0]) {   /* hidden networks: no name */
++            NetEntry n = { NULL, atoi(f[2]),
++                f[3][0] && strcmp(f[3], "--"), !strcmp(f[0], "*"), FALSE };
++            guint j;
++            for (j = 0; j < g_nets->len; j++) {   /* one entry per name */
++                NetEntry *o = &g_array_index(g_nets, NetEntry, j);
++                if (!strcmp(o->ssid, f[1])) {
++                    o->signal = MAX(o->signal, n.signal);
++                    o->in_use |= n.in_use;
++                    break;
++                }
++            }
++            if (j == g_nets->len) {
++                n.ssid = g_strdup(f[1]);
++                n.known = g_hash_table_contains(known, n.ssid);
++                g_array_append_val(g_nets, n);
++            }
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    g_free(out);
++    g_hash_table_unref(known);
++    g_array_sort(g_nets, net_cmp);
++    if (g_nets->len > NET_MAX)
++        g_array_set_size(g_nets, NET_MAX);
++    /* the same rows as shown: keep them (a click may be under way) */
++    gboolean same = old && old->len == g_nets->len;
++    for (guint i = 0; same && i < g_nets->len; i++) {
++        const NetEntry *a = &g_array_index(old, NetEntry, i);
++        const NetEntry *b = &g_array_index(g_nets, NetEntry, i);
++        same = !strcmp(a->ssid, b->ssid) && a->secure == b->secure
++            && a->in_use == b->in_use && a->known == b->known
++            && !strcmp(net_signal_icon(a->signal), net_signal_icon(b->signal));
++    }
++    if (same) {
++        g_array_unref(g_nets);
++        g_nets = old;
++        old = NULL;
++    }
++    if (g_nets->len && g_net_searching)
++        net_status(NULL);
++    else if (!g_nets->len && !cached)
++        net_status(_("No networks found"));
++    if (!same) {
++        net_render();
++        if (old)
++            g_array_unref(old);   /* after the rows that pointed into it */
++    }
++    /* the networks NetworkManager knows at once, then a fresh scan */
++    if (cached)
++        net_scan_run(FALSE);
++}
++
++static void net_scan(void) {
++    if (g_net_scanning)
++        return;
++    if (!wifi_info().up) {
++        if (g_nets)
++            g_array_set_size(g_nets, 0);
++        net_render();
++        net_status(_("Turn Wi-Fi on to see the networks"));
++        return;
++    }
++    if (!g_nets || !g_nets->len) {
++        net_status(_("Searching for networks…"));
++        g_net_searching = TRUE;
++    }
++    net_scan_run(TRUE);
++}
++
++/* cached: the networks of NetworkManager's last scan (at once), else
++ * a new scan when the last one is older than 30 s (a few seconds) */
++static void net_scan_run(gboolean cached) {
++    GSubprocess *sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE
++        | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL,
++        "nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
++        "device", "wifi", "list", "--rescan", cached ? "no" : "auto", NULL);
++    if (!sp)
++        return;
++    g_net_scanning = TRUE;
++    g_subprocess_communicate_utf8_async(sp, NULL, NULL, net_scan_done,
++        GINT_TO_POINTER(cached));
++    g_object_unref(sp);
++}
++
++/* Closed with the window: a typed password does not stay around. */
++static void net_list_close(void) {
++    if (!g_net_rev)
++        return;
++    gtk_revealer_set_reveal_child(GTK_REVEALER(g_net_rev), FALSE);
++    g_clear_pointer(&g_net_pw_ssid, g_free);
++    net_render();
++}
++
++static void net_list_toggle(void) {
++    if (gtk_revealer_get_reveal_child(GTK_REVEALER(g_net_rev))) {
++        net_list_close();
++        return;
++    }
++    gtk_revealer_set_reveal_child(GTK_REVEALER(g_net_rev), TRUE);
++    net_scan();
++}
++
++static void on_net_settings(GtkButton *b, gpointer u) {
++    (void)b;
++    (void)u;
++    run_async("nm-connection-editor");
++    ctrl_hide();
++}
++
++/* The revealer, packed under the Wi-Fi row by build_ui(). */
++static GtkWidget *net_list_new(void) {
++    g_net_rev = gtk_revealer_new();
++    gtk_revealer_set_transition_type(GTK_REVEALER(g_net_rev),
++        GTK_REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
++    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
++    gtk_style_context_add_class(gtk_widget_get_style_context(box), "netlist");
++    g_net_list = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++    gtk_box_pack_start(GTK_BOX(box), g_net_list, FALSE, FALSE, 0);
++    g_net_status = gtk_label_new("");
++    gtk_label_set_xalign(GTK_LABEL(g_net_status), 0);
++    gtk_label_set_line_wrap(GTK_LABEL(g_net_status), TRUE);
++    gtk_style_context_add_class(gtk_widget_get_style_context(g_net_status), "sub");
++    gtk_widget_set_margin_start(g_net_status, 8);
++    gtk_widget_set_no_show_all(g_net_status, TRUE);
++    gtk_box_pack_start(GTK_BOX(box), g_net_status, FALSE, FALSE, 4);
++    char *ed = g_find_program_in_path("nm-connection-editor");
++    if (ed) {
++        GtkWidget *s = gtk_button_new_with_label(_("Network Settings…"));
++        gtk_button_set_relief(GTK_BUTTON(s), GTK_RELIEF_NONE);
++        gtk_widget_set_halign(s, GTK_ALIGN_END);
++        g_signal_connect(s, "clicked", G_CALLBACK(on_net_settings), NULL);
++        gtk_box_pack_start(GTK_BOX(box), s, FALSE, FALSE, 0);
++        g_free(ed);
++    }
++    gtk_container_add(GTK_CONTAINER(g_net_rev), box);
++    return g_net_rev;
++}
++
+ /* ---------- show / hide / toggle ---------- */
+ 
+ static void ctrl_hide(void) {
+     DBG("hide\n");
+     if (g_win && gtk_widget_is_visible(g_win))
+         gtk_widget_hide(g_win);
++    net_list_close();
+ }
+ 
+ static void ctrl_position(void) {
+@@ -2037,6 +2545,14 @@
+     if (g_syncing)
+         return;
+     gboolean on = gtk_switch_get_active(GTK_SWITCH(sw));
++    if (nm_running()) {
++        /* the radio; NetworkManager joins the known networks itself */
++        wifi_set(on);
++        if (!on)
++            net_list_close();
++        g_timeout_add(1500, on_poll_once, NULL);
++        return;
++    }
+     if (on && wifi_no_network()) {
+         /* Nothing to connect to yet: the list, not a switch that
+          * falls back to off */
+@@ -2054,6 +2570,10 @@
+ static void on_networks_clicked(GtkButton *b, gpointer u) {
+     (void)b;
+     (void)u;
++    if (nm_running()) {
++        net_list_toggle();
++        return;
++    }
+     /* trame-gui only changes settings as root, like its menu entry */
+     char *cmd = g_strdup_printf("%s trame-gui wifi", su_cmd());
+     run_async(cmd);
+@@ -2406,6 +2926,9 @@
+         "#cocon-ctrl button.sess { padding: 8px; }"
+         "#cocon-ctrl button.rowbtn { padding: 0; border-width: 0; min-width: 0; min-height: 0; }"
+         "#cocon-ctrl button.power { color: @error_color; }"
++        "#cocon-ctrl .netlist { background: alpha(@fg_color, 0.05); border-radius: 10px; padding: 4px; }"
++        "#cocon-ctrl button.netrow { padding: 6px 8px; border-radius: 8px; }"
++        "#cocon-ctrl button.netrow label { color: @fg_color; }"
+         /* ALSA control selector: flat, reads like the value next to it */
+         "#cocon-ctrl combobox.ctlsel button { background: none; border: none; "
+         "box-shadow: none; padding: 0 2px; min-height: 0; "
+@@ -2446,6 +2969,7 @@
+     g_wifi_row = setting_row("cocon-wifi", _("Wi-Fi"), &g_wifi_sub,
+         NULL, wifi_box);
+     gtk_box_pack_start(GTK_BOX(vbox), g_wifi_row, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(vbox), net_list_new(), FALSE, FALSE, 0);
+ 
+     /* Bluetooth row: switch + Devices… (trame-gui pairing page) */
+     g_sw_bt = gtk_switch_new();
