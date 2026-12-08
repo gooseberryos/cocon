@@ -1,3 +1,12 @@
+cocon (0~hg20261205.r232-17) unstable; urgency=medium
+
+  * Patch 0025: cocon-dm reads /etc/xdg/cocon/greeter.conf (a background
+    picture, the dark theme variant) and no longer shows a bar under the
+    password field; cocon-lock draws the clock, the date, the user's
+    initial and a rounded field on the lock.conf picture or a dark colour.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 23:00:00 +0530
+
 cocon (0~hg20261205.r232-16) unstable; urgency=medium
 
   * Patch 0023: cocon-session lists _GTK_FRAME_EXTENTS for Openbox when

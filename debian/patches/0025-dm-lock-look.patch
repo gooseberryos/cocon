@@ -1,0 +1,658 @@
+Description: cocon-dm and cocon-lock: a background picture, a lock screen like the greeter
+ cocon-dm reads /etc/xdg/cocon/greeter.conf: background= (an image,
+ scaled to cover the monitor; the clock, the date and the bottom bar
+ turn white and the card translucent over it) and dark=true (the
+ theme's dark variant). The theme's .error rule (an info bar colour in
+ Greybird-based themes) no longer paints a bar under the password.
+ .
+ cocon-lock draws the whole primary monitor: the background of
+ lock.conf (a binary PPM, scaled with XRender) or a dark colour, the
+ clock and the date, and unless idle the user's initial in a circle of
+ the accent, the name and a rounded password field. The accent falls
+ back to the flavor's accent-dark (/etc/xdg/cocon/theme.conf) before the
+ SliTaz orange. The clock is redrawn every minute. Fonts: Cantarell,
+ then the default sans-serif.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+--- a/dm/src/cocon-dm.c	2026-12-08 14:04:50.401859602 +0530
++++ b/dm/src/cocon-dm.c	2026-12-08 22:51:22.956871370 +0530
+@@ -223,6 +223,59 @@
+     return gdk_rgba_to_string(&c);
+ }
+ 
++/* The greeter's look, /etc/xdg/cocon/greeter.conf:
++ *   [greeter]
++ *   background=/path/to/image   behind everything, scaled to cover
++ *   dark=true                   the theme's dark variant
++ * Without the file: the theme's background colour, as before. */
++static GdkPixbuf *g_bg;         /* the background at the window's size */
++static char *g_bg_path;
++
++static void greeter_conf(void) {
++    GKeyFile *kf = g_key_file_new();
++    if (g_key_file_load_from_file(kf, "/etc/xdg/cocon/greeter.conf",
++                                  G_KEY_FILE_NONE, NULL)) {
++        char *bg = g_key_file_get_string(kf, "greeter", "background", NULL);
++        if (bg && *g_strstrip(bg))
++            g_bg_path = bg;
++        else
++            g_free(bg);
++        if (g_key_file_get_boolean(kf, "greeter", "dark", NULL))
++            g_object_set(gtk_settings_get_default(),
++                         "gtk-application-prefer-dark-theme", TRUE, NULL);
++    }
++    g_key_file_free(kf);
++}
++
++/* scaled to cover w x h, centred, once */
++static void greeter_bg_load(int w, int h) {
++    if (!g_bg_path)
++        return;
++    GdkPixbuf *src = gdk_pixbuf_new_from_file(g_bg_path, NULL);
++    if (!src)
++        return;
++    int iw = gdk_pixbuf_get_width(src), ih = gdk_pixbuf_get_height(src);
++    double sc = MAX((double)w / iw, (double)h / ih);
++    int sw = MAX(w, (int)(iw * sc + 0.5)), sh = MAX(h, (int)(ih * sc + 0.5));
++    GdkPixbuf *big = gdk_pixbuf_scale_simple(src, sw, sh, GDK_INTERP_BILINEAR);
++    g_object_unref(src);
++    if (!big)
++        return;
++    g_bg = gdk_pixbuf_new_subpixbuf(big, (sw - w) / 2, (sh - h) / 2, w, h);
++    g_object_unref(big);    /* the sub-pixbuf keeps the pixels */
++}
++
++static gboolean greeter_bg_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
++    (void)u;
++    if (g_bg) {
++        int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
++        gdk_cairo_set_source_pixbuf(cr, g_bg, (ww - gdk_pixbuf_get_width(g_bg)) / 2,
++                                    (wh - gdk_pixbuf_get_height(g_bg)) / 2);
++        cairo_paint(cr);
++    }
++    return FALSE;
++}
++
+ static void greeter_css(GtkWidget *win) {
+     GtkStyleContext *ctx = gtk_widget_get_style_context(win);
+     char *bg = theme_color(ctx, "bg_color", "#1c1e22");
+@@ -242,7 +295,8 @@
+         "#cocon-dm entry { min-height: 38px; border-radius: 10px; }\n"
+         "#cocon-dm combobox .linked > entry { border-radius: 10px 0 0 10px; }\n"
+         "#cocon-dm combobox .linked > button { border-radius: 0 10px 10px 0; }\n"
+-        "#cocon-dm .error { color: #e5534b; }\n"
++        "#cocon-dm label.error { color: #e5534b; background: none;"
++        "  border: none; text-shadow: none; }\n"
+         "#cocon-dm .pill { border-radius: 18px; padding: 6px 14px;"
+         "  background-image: none; background-color: alpha(%s, 0.06);"
+         "  border: 1px solid alpha(%s, 0.10); }\n"
+@@ -250,6 +304,22 @@
+         "#cocon-dm .pill.poweroff:hover { background-color: alpha(#e5534b, 0.30);"
+         "  border-color: alpha(#e5534b, 0.50); }\n",
+         bg, base, fg, sbg, sfg, fg, fg, fg);
++    if (g_bg) {
++        /* on a picture: the window paints none, light text, glass card */
++        char *more = g_strdup_printf("%s"
++            "#cocon-dm { background-color: transparent; }\n"
++            "#cocon-dm .clock, #cocon-dm .date, #cocon-dm .bar label {"
++            "  color: #ffffff; text-shadow: 0 1px 3px alpha(black, 0.45); }\n"
++            "#cocon-dm .bar label.dim-label { opacity: 0.75; }\n"
++            "#cocon-dm .card { background-color: alpha(%s, 0.88);"
++            "  border-color: alpha(white, 0.10); }\n"
++            "#cocon-dm .pill { background-color: alpha(black, 0.30);"
++            "  border-color: alpha(white, 0.14); }\n"
++            "#cocon-dm .pill:hover { background-color: alpha(white, 0.16); }\n",
++            css, base);
++        g_free(css);
++        css = more;
++    }
+     GtkCssProvider *p = gtk_css_provider_new();
+     gtk_css_provider_load_from_data(p, css, -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+@@ -485,9 +555,12 @@
+     GdkRectangle geo = { 0, 0, 1024, 768 };
+     if (mon)
+         gdk_monitor_get_geometry(mon, &geo);
++    greeter_conf();
++    greeter_bg_load(geo.width, geo.height);
+     g.win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+     gtk_widget_set_name(g.win, "cocon-dm");
+     greeter_css(g.win);
++    g_signal_connect(g.win, "draw", G_CALLBACK(greeter_bg_draw), NULL);
+     gtk_window_set_title(GTK_WINDOW(g.win), "cocon-dm");
+     gtk_window_set_decorated(GTK_WINDOW(g.win), FALSE);
+     gtk_window_move(GTK_WINDOW(g.win), geo.x, geo.y);
+--- a/lock/README.md	2026-12-05 16:33:27.000000000 +0530
++++ b/lock/README.md	2026-12-08 22:51:44.548870695 +0530
+@@ -1,6 +1,7 @@
+ # cocon-lock
+ 
+-Lock the X session: a black screen and a password field, nothing else.
++Lock the X session: the clock, the user's initial and name, and a
++password field, on a dark colour or on the picture set in lock.conf.
+ The session stays open with its windows; type your password and find
+ everything as it was. Logout closes every window, a lock does not.
+ 
+@@ -14,6 +15,20 @@
+ password). A caller that suspends must check it was locked: with a
+ COMMAND, the command only runs once the lock is in place.
+ 
++## Look
++
++`/etc/xdg/cocon/lock.conf`, then `~/.config/cocon/lock.conf`:
++
++```ini
++[lock]
++background=/usr/share/backgrounds/flavor/lock.ppm
++```
++
++A binary PPM (P6, at most 4096 x 4096): no image library in a setuid
++program. It is scaled to cover the primary monitor. The accent (the
++circle, the field's border) comes from cocon-ctrl's choice, else
++`accent-dark` in `/etc/xdg/cocon/theme.conf`.
++
+ ## Keys
+ 
+ Enter checks the password, Backspace deletes a character, Escape or
+--- a/lock/src/Makefile	2026-12-05 16:33:27.000000000 +0530
++++ b/lock/src/Makefile	2026-12-08 22:49:27.852874971 +0530
+@@ -6,8 +6,8 @@
+ 
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+-CFLAGS  += $(shell pkg-config --cflags x11 xft xrandr)
+-LIBS    := $(shell pkg-config --libs x11 xft xrandr) -lcrypt
++CFLAGS  += $(shell pkg-config --cflags x11 xft xrandr xrender)
++LIBS    := $(shell pkg-config --libs x11 xft xrandr xrender) -lcrypt -lm
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin
+--- a/lock/src/cocon-lock.c	2026-12-05 16:33:27.000000000 +0530
++++ b/lock/src/cocon-lock.c	2026-12-08 23:09:23.816837560 +0530
+@@ -46,6 +46,8 @@
+ #include <X11/keysym.h>
+ #include <X11/Xft/Xft.h>
+ #include <X11/extensions/Xrandr.h>
++#include <X11/extensions/Xrender.h>
++#include <math.h>
+ 
+ #ifndef GETTEXT_PACKAGE
+ #define GETTEXT_PACKAGE "cocon-lock"
+@@ -59,18 +61,19 @@
+ #define IDLE_HIDE  30   /* s without input before the prompt goes away */
+ #define DELAY_MAX  30   /* s, longest wait after wrong passwords */
+ 
+-#define COL_BG     "#000000"
++#define COL_BG     "#0f1316"
+ #define COL_FIELD  "#15171b"
+-#define COL_FG     "#e6e8ed"
+-#define COL_DIM    "#7d828c"
++#define COL_FG     "#f4f6f7"
++#define COL_DIM    "#b4bcc2"
+ #define COL_ACCENT "#fcaf3e"
+ #define COL_ERROR  "#e5534b"
+ 
+ enum { E_NONE, E_NOUSER, E_NOHASH, E_LOCKED };
+-enum { C_BG, C_FIELD, C_FG, C_DIM, C_ACCENT, C_ERROR, C_N };
++enum { C_BG, C_FIELD, C_FG, C_DIM, C_ACCENT, C_ERROR, C_AVATAR, C_N };
+ 
+ static char *hash;              /* copy of the caller's hash */
+ static char who[128];           /* name shown on the lock */
++static char initial[8];         /* first letter of the login, in the circle */
+ static char live_pass[64];      /* live system, password = login: shown */
+ 
+ static Display *dpy;
+@@ -78,7 +81,13 @@
+ static Window *wins;
+ static Window w0;               /* default screen's window, holds the grab */
+ static int scr0;
+-static XftFont *font_big, *font_small;
++static XftFont *font_big, *font_small, *font_clock, *font_date, *font_initial;
++static char bg_path[256];       /* lock.conf background=, a binary PPM */
++static unsigned char *bg_rgb;   /* the PPM's pixels, loaded once */
++static int bg_iw, bg_ih;
++static Pixmap bgpm;             /* the background at the monitor's size */
++static int bg_w, bg_h;
++static int last_min = -1;       /* the clock is redrawn when it changes */
+ static XftColor col[C_N];
+ static XIC xic;
+ static int mon_x, mon_y, mon_w, mon_h;  /* monitor the prompt sits on */
+@@ -135,6 +144,8 @@
+                  pw->pw_name);
+     else
+         snprintf(who, sizeof who, "%s", pw->pw_name);
++    initial[0] = toupper((unsigned char)pw->pw_name[0]);
++    initial[1] = '\0';
+ #ifdef LOCK_TEST
+     /* make test: fixed password "test", no setuid needed */
+     const char *h = crypt("test", "$6$coconlocktest$");
+@@ -189,40 +200,256 @@
+ 
+ /* ---- display ---------------------------------------------------- */
+ 
++/* "#rrggbb" of KEY in [SECTION] of PATH into out (8 bytes) */
++static int conf_color(const char *path, const char *section, const char *key,
++                      char *out) {
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return 0;
++    char line[128], head[64];
++    snprintf(head, sizeof head, "[%s]", section);
++    size_t kl = strlen(key);
++    int in = 0, found = 0;
++    while (fgets(line, sizeof line, f)) {
++        line[strcspn(line, "\r\n")] = 0;
++        if (line[0] == '[')
++            in = !strcmp(line, head);
++        else if (in && !strncmp(line, key, kl) && line[kl] == '='
++                 && line[kl + 1] == '#' && strlen(line + kl + 2) == 6
++                 && strspn(line + kl + 2, "0123456789abcdefABCDEF") == 6) {
++            snprintf(out, 8, "%s", line + kl + 1);
++            found = 1;
++        }
++    }
++    fclose(f);
++    return found;
++}
++
+ /* The accent of the theme: cocon-ctrl saves the user's choice in
+- * ctrl.conf ([theme] accent=#rrggbb), the SliTaz orange otherwise. Read
+- * after drop_root(), as the user. A dark accent is drawn half way to
+- * white: it is a thin border and a line of text on black. */
+-static void accent_read(char *out) {
++ * ctrl.conf ([theme] accent=#rrggbb), else the flavor's dark accent
++ * (/etc/xdg/cocon/theme.conf, accent-dark), else the SliTaz orange. Read
++ * after drop_root(), as the user. out: the accent itself (the circle
++ * behind the initial); light: a dark accent drawn half way to white, for
++ * a thin border and a line of text on a dark background. */
++static void accent_read(char *out, char *light) {
+     strcpy(out, COL_ACCENT);
++    conf_color("/etc/xdg/cocon/theme.conf", "theme", "accent-dark", out);
+     struct passwd *pw = getpwuid(getuid());
+-    if (!pw || !pw->pw_dir)
+-        return;
+-    char path[512], line[128];
+-    snprintf(path, sizeof path, "%s/.config/cocon/ctrl.conf", pw->pw_dir);
++    if (pw && pw->pw_dir) {
++        char path[512];
++        snprintf(path, sizeof path, "%s/.config/cocon/ctrl.conf", pw->pw_dir);
++        conf_color(path, "theme", "accent", out);
++    }
++    unsigned r, g, b;
++    strcpy(light, out);
++    if (sscanf(out + 1, "%2x%2x%2x", &r, &g, &b) == 3
++        && (r * 299 + g * 587 + b * 114) / 1000 < 120)
++        snprintf(light, 8, "#%02hhx%02hhx%02hhx", (unsigned char)((r + 255) / 2),
++                 (unsigned char)((g + 255) / 2), (unsigned char)((b + 255) / 2));
++}
++
++/* lock.conf: /etc/xdg/cocon/lock.conf, then ~/.config/cocon/lock.conf.
++ * [lock] background=/path/to/image.ppm (binary PPM, P6): the picture
++ * behind the clock and the prompt, scaled to cover the monitor. Read
++ * after drop_root(), as the user. Without one, a plain dark colour. */
++static void lock_conf_file(const char *path) {
+     FILE *f = fopen(path, "r");
+     if (!f)
+         return;
+-    int in_theme = 0;
+-    unsigned r, g, b;
++    char line[512];
++    int in_lock = 0;
+     while (fgets(line, sizeof line, f)) {
+         line[strcspn(line, "\r\n")] = 0;
+         if (line[0] == '[')
+-            in_theme = !strcmp(line, "[theme]");
+-        else if (in_theme && !strncmp(line, "accent=#", 8) && strlen(line) == 14
+-                 && strspn(line + 8, "0123456789abcdefABCDEF") == 6
+-                 && sscanf(line + 8, "%2x%2x%2x", &r, &g, &b) == 3) {
+-            if ((r * 299 + g * 587 + b * 114) / 1000 < 120) {
+-                r = (r + 255) / 2;
+-                g = (g + 255) / 2;
+-                b = (b + 255) / 2;
+-            }
+-            snprintf(out, 8, "#%02x%02x%02x", r, g, b);
++            in_lock = !strcmp(line, "[lock]");
++        else if (in_lock && !strncmp(line, "background=", 11))
++            snprintf(bg_path, sizeof bg_path, "%.255s", line + 11);
++    }
++    fclose(f);
++}
++
++static void lock_conf_read(void) {
++    lock_conf_file("/etc/xdg/cocon/lock.conf");
++#ifdef LOCK_TEST
++    if (getenv("COCON_LOCK_CONF"))
++        lock_conf_file(getenv("COCON_LOCK_CONF"));
++#endif
++    struct passwd *pw = getpwuid(getuid());
++    if (pw && pw->pw_dir) {
++        char path[512];
++        snprintf(path, sizeof path, "%s/.config/cocon/lock.conf", pw->pw_dir);
++        lock_conf_file(path);
++    }
++}
++
++/* next number of a PPM header, skipping blanks and # comments */
++static int ppm_num(FILE *f) {
++    int c, v = 0, digits = 0;
++    while ((c = fgetc(f)) != EOF) {
++        if (c == '#')
++            while ((c = fgetc(f)) != EOF && c != '\n')
++                ;
++        else if (!isspace(c))
++            break;
++    }
++    while (c != EOF && isdigit(c) && digits < 6) {
++        v = v * 10 + (c - '0');
++        digits++;
++        c = fgetc(f);
++    }
++    /* one blank ends the number (and the header, after maxval) */
++    return digits && (c == EOF || isspace(c)) ? v : -1;
++}
++
++/* A binary PPM (P6, maxval 255, at most 4096 x 4096): no image library
++ * in a setuid program. */
++static void ppm_load(void) {
++    if (!*bg_path)
++        return;
++    FILE *f = fopen(bg_path, "rb");
++    if (!f)
++        return;
++    int w, h, max;
++    if (fgetc(f) == 'P' && fgetc(f) == '6' && (w = ppm_num(f)) > 0
++        && (h = ppm_num(f)) > 0 && (max = ppm_num(f)) == 255
++        && w <= 4096 && h <= 4096) {
++        size_t n = (size_t)w * h * 3;
++        bg_rgb = malloc(n);
++        if (bg_rgb && fread(bg_rgb, 1, n, f) == n) {
++            bg_iw = w;
++            bg_ih = h;
++        } else {
++            free(bg_rgb);
++            bg_rgb = NULL;
+         }
+     }
+     fclose(f);
+ }
+ 
++static int mask_shift(unsigned long m) {
++    int s = 0;
++    while (m && !(m & 1)) {
++        m >>= 1;
++        s++;
++    }
++    return s;
++}
++
++/* The background at the monitor's size, cropped to cover it (XRender
++ * scales it, bilinear). Rebuilt when the monitor changes. */
++static void bg_build(void) {
++    if (bgpm && bg_w == mon_w && bg_h == mon_h)
++        return;
++    if (bgpm)
++        XFreePixmap(dpy, bgpm);
++    bgpm = None;
++    if (!bg_rgb)
++        return;
++    Visual *vis = DefaultVisual(dpy, scr0);
++    int depth = DefaultDepth(dpy, scr0);
++    XRenderPictFormat *fmt = XRenderFindVisualFormat(dpy, vis);
++    if (!fmt || vis->class != TrueColor || depth < 24)
++        return;
++    XImage *img = XCreateImage(dpy, vis, depth, ZPixmap, 0, NULL,
++                               bg_iw, bg_ih, 32, 0);
++    if (!img)
++        return;
++    img->data = malloc((size_t)img->bytes_per_line * bg_ih);
++    if (!img->data) {
++        XDestroyImage(img);
++        return;
++    }
++    int rs = mask_shift(vis->red_mask), gs = mask_shift(vis->green_mask),
++        bs = mask_shift(vis->blue_mask);
++    const unsigned char *p = bg_rgb;
++    for (int y = 0; y < bg_ih; y++)
++        for (int x = 0; x < bg_iw; x++, p += 3)
++            XPutPixel(img, x, y, ((unsigned long)p[0] << rs) |
++                      ((unsigned long)p[1] << gs) | ((unsigned long)p[2] << bs));
++    Window root = RootWindow(dpy, scr0);
++    Pixmap src = XCreatePixmap(dpy, root, bg_iw, bg_ih, depth);
++    GC gc = XCreateGC(dpy, src, 0, NULL);
++    XPutImage(dpy, src, gc, img, 0, 0, 0, 0, bg_iw, bg_ih);
++    XFreeGC(dpy, gc);
++    XDestroyImage(img);
++
++    bgpm = XCreatePixmap(dpy, root, mon_w, mon_h, depth);
++    bg_w = mon_w;
++    bg_h = mon_h;
++    Picture ps = XRenderCreatePicture(dpy, src, fmt, 0, NULL);
++    Picture pd = XRenderCreatePicture(dpy, bgpm, fmt, 0, NULL);
++    double sx = (double)mon_w / bg_iw, sy = (double)mon_h / bg_ih;
++    double sc = sx > sy ? sx : sy;
++    double ox = (bg_iw * sc - mon_w) / 2, oy = (bg_ih * sc - mon_h) / 2;
++    XTransform t = {{
++        { XDoubleToFixed(1 / sc), 0, XDoubleToFixed(ox / sc) },
++        { 0, XDoubleToFixed(1 / sc), XDoubleToFixed(oy / sc) },
++        { 0, 0, XDoubleToFixed(1) } }};
++    XRenderSetPictureTransform(dpy, ps, &t);
++    XRenderSetPictureFilter(dpy, ps, FilterBilinear, NULL, 0);
++    XRenderComposite(dpy, PictOpSrc, ps, None, pd, 0, 0, 0, 0, 0, 0,
++                     mon_w, mon_h);
++    XRenderFreePicture(dpy, ps);
++    XRenderFreePicture(dpy, pd);
++    XFreePixmap(dpy, src);
++}
++
++/* A rounded box (radius r; r = w/2 = h/2 for a circle), antialiased, in
++ * colour c at opacity a. ring > 0: only a border that wide. */
++static void round_fill(Picture dst, const XftColor *c, double a, int x, int y,
++                       int w, int h, double r, double ring) {
++    if (w <= 0 || h <= 0)
++        return;
++    Window root = RootWindow(dpy, scr0);
++    Pixmap mp = XCreatePixmap(dpy, root, w, h, 8);
++    XImage *img = XCreateImage(dpy, DefaultVisual(dpy, scr0), 8, ZPixmap, 0,
++                               NULL, w, h, 8, 0);
++    if (!img) {
++        XFreePixmap(dpy, mp);
++        return;
++    }
++    img->data = calloc(1, (size_t)img->bytes_per_line * h);
++    if (!img->data) {
++        XDestroyImage(img);
++        XFreePixmap(dpy, mp);
++        return;
++    }
++    for (int j = 0; j < h; j++)
++        for (int i = 0; i < w; i++) {
++            /* signed distance from the pixel centre to the box edge */
++            double px = i + 0.5, py = j + 0.5;
++            double qx = fabs(px - w / 2.0) - (w / 2.0 - r);
++            double qy = fabs(py - h / 2.0) - (h / 2.0 - r);
++            double ox = qx > 0 ? qx : 0, oy = qy > 0 ? qy : 0;
++            double in = qx > qy ? qx : qy;
++            double d = sqrt(ox * ox + oy * oy) + (in < 0 ? in : 0) - r;
++            double cov = 0.5 - d;
++            cov = cov < 0 ? 0 : cov > 1 ? 1 : cov;
++            if (ring > 0) {
++                double inner = 0.5 - (d + ring);
++                inner = inner < 0 ? 0 : inner > 1 ? 1 : inner;
++                cov -= inner;
++            }
++            img->data[j * img->bytes_per_line + i] = (char)(cov * 255 + 0.5);
++        }
++    GC gc = XCreateGC(dpy, mp, 0, NULL);
++    XPutImage(dpy, mp, gc, img, 0, 0, 0, 0, w, h);
++    XFreeGC(dpy, gc);
++    XDestroyImage(img);
++    Picture mask = XRenderCreatePicture(dpy, mp,
++        XRenderFindStandardFormat(dpy, PictStandardA8), 0, NULL);
++    XRenderColor rc = c->color;
++    rc.red = rc.red * a;
++    rc.green = rc.green * a;
++    rc.blue = rc.blue * a;
++    rc.alpha = 0xffff * a;
++    Picture src = XRenderCreateSolidFill(dpy, &rc);
++    XRenderComposite(dpy, PictOpOver, src, mask, dst, 0, 0, 0, 0, x, y, w, h);
++    XRenderFreePicture(dpy, src);
++    XRenderFreePicture(dpy, mask);
++    XFreePixmap(dpy, mp);
++}
++
+ /* RandR 1.2/1.3 servers (the NVIDIA driver): the CRTC of the primary
+  * output, else the first CRTC in use. */
+ static int find_crtc(Window root) {
+@@ -313,30 +540,70 @@
+     return c;
+ }
+ 
++/* The primary monitor, drawn whole: the background, the clock and the
++ * date; unless the prompt is hidden, the user's initial in a circle, the
++ * name, the password field and one line of messages under it. */
+ static void draw(void) {
+-    int bh = font_big->ascent + font_big->descent;
+-    int sh = font_small->ascent + font_small->descent;
+-    int fw = bh * 12, fh = sh * 2 + 8, gap = sh;
+-    int W = fw + 2 * bh * 4, H = bh + gap + fh + gap / 2 + sh;
+-    if (W > mon_w)
+-        W = mon_w;
+-    if (fw > W)
+-        fw = W;
++    int W = mon_w, H = mon_h;
+     int depth = DefaultDepth(dpy, scr0);
+     Pixmap pm = XCreatePixmap(dpy, w0, W, H, depth);
++    GC gc = XCreateGC(dpy, pm, 0, NULL);
+     XftDraw *d = XftDrawCreate(dpy, pm, DefaultVisual(dpy, scr0),
+                                DefaultColormap(dpy, scr0));
+-    XftDrawRect(d, &col[C_BG], 0, 0, W, H);
++    bg_build();
++    if (bgpm)
++        XCopyArea(dpy, bgpm, pm, gc, 0, 0, W, H, 0, 0);
++    else
++        XftDrawRect(d, &col[C_BG], 0, 0, W, H);
++    Picture pic = XftDrawPicture(d);
+ 
+-    if (!hidden) {
+-        int cx = W / 2;
+-        draw_text(d, font_big, &col[C_FG], cx, 0, who);
++    int ch = font_clock->ascent + font_clock->descent;
++    int dh = font_date->ascent + font_date->descent;
++    int bh = font_big->ascent + font_big->descent;
++    int sh = font_small->ascent + font_small->descent;
++    int av = 88, fw = 300, fh = 40;
++    if (fw > W - 40)
++        fw = W - 40;
++    /* clock block alone when hidden, else clock + prompt, centred */
++    int block = ch + 4 + dh;
++    int prompt = 40 + av + 14 + bh + 16 + fh + 10 + sh;
++    int y = (H - block - (hidden ? 0 : prompt)) / 2;
++    if (y < 0)
++        y = 0;
++    int cx = W / 2;
++
++    time_t now = time(NULL);
++    struct tm tm;
++    localtime_r(&now, &tm);
++    last_min = tm.tm_min;
++    char buf[128];
++    strftime(buf, sizeof buf, "%H:%M", &tm);
++    draw_text(d, font_clock, &col[C_FG], cx, y, buf);
++    y += ch + 4;
++    if (!strftime(buf, sizeof buf, "%A %-d %B", &tm))
++        *buf = '\0';
++    draw_text(d, font_date, &col[C_DIM], cx, y, buf);
++    y += dh + 40;
+ 
+-        int fx = (W - fw) / 2, fy = bh + gap;
+-        XftColor *border = wrong ? &col[C_ERROR] :
+-                           plen ? &col[C_ACCENT] : &col[C_DIM];
+-        XftDrawRect(d, border, fx, fy, fw, fh);
+-        XftDrawRect(d, &col[C_FIELD], fx + 1, fy + 1, fw - 2, fh - 2);
++    if (!hidden) {
++        /* the initial in a circle of the accent */
++        round_fill(pic, &col[C_AVATAR], 1.0, cx - av / 2, y, av, av, av / 2.0, 0);
++        int iw = text_width(font_initial, initial);
++        int ih = font_initial->ascent + font_initial->descent;
++        XftDrawStringUtf8(d, &col[C_FG], font_initial, cx - iw / 2,
++                          y + (av - ih) / 2 + font_initial->ascent,
++                          (const FcChar8 *)initial, strlen(initial));
++        y += av + 14;
++        draw_text(d, font_big, &col[C_FG], cx, y, who);
++        y += bh + 16;
++
++        int fx = cx - fw / 2, fy = y;
++        round_fill(pic, &col[C_FIELD], 0.72, fx, fy, fw, fh, 10, 0);
++        if (wrong || plen)
++            round_fill(pic, wrong ? &col[C_ERROR] : &col[C_ACCENT], 1.0,
++                       fx, fy, fw, fh, 10, 2);
++        else
++            round_fill(pic, &col[C_FG], 0.18, fx, fy, fw, fh, 10, 1);
+ 
+         int ty = fy + (fh - sh) / 2;
+         if (!plen) {
+@@ -357,7 +624,6 @@
+ 
+         char msg[160] = "";
+         XftColor *mc = &col[C_DIM];
+-        time_t now = time(NULL);
+         if (checking) {
+             snprintf(msg, sizeof msg, "%s", _("Checking..."));
+         } else if (wrong && now < wait_until) {
+@@ -374,12 +640,10 @@
+             snprintf(msg, sizeof msg, _("Live system: the password is %s"), live_pass);
+         }
+         if (*msg)
+-            draw_text(d, font_small, mc, cx, fy + fh + gap / 2, msg);
++            draw_text(d, font_small, mc, cx, fy + fh + 10, msg);
+     }
+ 
+-    int x = mon_x + (mon_w - W) / 2, y = mon_y + (mon_h - H) / 2;
+-    GC gc = XCreateGC(dpy, pm, 0, NULL);
+-    XCopyArea(dpy, pm, w0, gc, 0, 0, W, H, x, y);
++    XCopyArea(dpy, pm, w0, gc, 0, 0, W, H, mon_x, mon_y);
+     XFreeGC(dpy, gc);
+     XftDrawDestroy(d);
+     XFreePixmap(dpy, pm);
+@@ -467,15 +731,20 @@
+ 
+     Visual *vis = DefaultVisual(dpy, scr0);
+     Colormap cm = DefaultColormap(dpy, scr0);
+-    char accent[8];
+-    accent_read(accent);
++    char accent[8], accent_light[8];
++    accent_read(accent, accent_light);
++    lock_conf_read();
++    ppm_load();
+     const char *names[C_N] = { COL_BG, COL_FIELD, COL_FG, COL_DIM,
+-                               accent, COL_ERROR };
++                               accent_light, COL_ERROR, accent };
+     for (int i = 0; i < C_N; i++)
+         XftColorAllocName(dpy, vis, cm, names[i], &col[i]);
+-    font_big = XftFontOpenName(dpy, scr0, "Sans:size=20");
+-    font_small = XftFontOpenName(dpy, scr0, "Sans:size=12");
+-    if (!font_big || !font_small)
++    font_big = XftFontOpenName(dpy, scr0, "Cantarell,sans-serif:size=17");
++    font_small = XftFontOpenName(dpy, scr0, "Cantarell,sans-serif:size=12");
++    font_clock = XftFontOpenName(dpy, scr0, "Cantarell,sans-serif:weight=light:size=56");
++    font_date = XftFontOpenName(dpy, scr0, "Cantarell,sans-serif:size=14");
++    font_initial = XftFontOpenName(dpy, scr0, "Cantarell,sans-serif:weight=bold:size=28");
++    if (!font_big || !font_small || !font_clock || !font_date || !font_initial)
+         die(_("cannot load a font"));
+ 
+     XIM im = XOpenIM(dpy, NULL, NULL, NULL);
+@@ -644,8 +913,12 @@
+         }
+         poll(&pfd, 1, 1000);
+         time_t now = time(NULL);
++        struct tm tm;
++        localtime_r(&now, &tm);
+         if (wrong && wait_until && now <= wait_until)
+             draw();             /* countdown, then plain "Wrong password" */
++        else if (tm.tm_min != last_min)
++            draw();             /* the clock */
+         if (wait_until && now > wait_until)
+             wait_until = 0;
+         if (!hidden && !plen && now - last_input >= IDLE_HIDE) {
