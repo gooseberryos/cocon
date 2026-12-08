@@ -1,0 +1,614 @@
+Description: Mixed mode: the light theme with a dark panel, dock and wallpaper
+ Besides light and dark, cocon-ctrl gets a third mode, "mixed": light
+ windows with the dark panel and dock (style=dark in [panel] of
+ panel.conf and [dock] of dock.conf, see the panel and dock style
+ patch) and the dark wallpaper, as GNOME and openSUSE do.
+ .
+ The mode is not stored on its own: dark is the dark GTK theme, mixed
+ is the light theme with dark bars. `cocon-ctrl --theme light|mixed|dark`
+ sets it; the dark mode switch of the quick settings goes back to light
+ or mixed, whichever was in use. Each mode keeps its own wallpaper
+ (<key>-light, <key>-mixed and <key>-dark in [desktop] of files.conf);
+ the mixed one defaults to wallpaper-mixed of theme.conf, else the dark
+ wallpaper. Settings > Appearance shows Light, Mixed and Dark and one
+ wallpaper section per mode. A flavor makes mixed the default with
+ style=dark in /etc/xdg/cocon/panel.conf.
+ .
+ background= of panel.conf and dock.conf is now the colour of the dark
+ style only: with style=theme (light mode) the bars take the theme's
+ own background, else a flavor's dark colour stayed in light mode.
+ The panel and the dock also reload when their file is replaced by a
+ rename (g_file_set_contents), so light <-> mixed, which keeps the GTK
+ theme, restyles them at once.
+Forwarded: no
+Last-Update: 2026-12-08
+---
+--- a/ctrl/README.md	2026-12-05 16:33:27.000000000 +0530
++++ b/ctrl/README.md	2026-12-08 08:22:11.742502687 +0530
+@@ -42,7 +42,7 @@
+ ```sh
+ ./src/cocon-ctrl            # toggle the panel (single-instance)
+ ./src/cocon-ctrl --toggle   # same
+-./src/cocon-ctrl --theme dark   # or light: the dark mode switch, from scripts and cocon-prefs
++./src/cocon-ctrl --theme dark   # or light, mixed (light windows, dark panel, dock and wallpaper): from scripts and cocon-prefs
+ ./src/cocon-ctrl --accent '#3584e4'   # or default: accent color of both modes
+ ./src/cocon-ctrl --show     # force show
+ ./src/cocon-ctrl --hide     # hide
+--- a/ctrl/src/cocon-ctrl.c	2026-12-08 08:45:07.622459649 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-08 08:22:06.046502866 +0530
+@@ -1063,6 +1063,8 @@
+ #define LIGHT_BASE   "#ffffff"
+ #define WALL_DARK    flavor("wallpaper-dark", "/usr/share/cocon/wallpapers/slitaz-dark.jpg")
+ #define WALL_LIGHT   flavor("wallpaper-light", "/usr/share/cocon/wallpapers/slitaz-light.jpg")
++#define WALL_MIXED   flavor("wallpaper-mixed", WALL_DARK)
++#define MIXED_DESK_BG flavor("background-mixed", DARK_DESK_BG)
+ 
+ static gboolean theme_available(void) {
+     char *t = g_build_filename(".themes", THEME_DARK, NULL);
+@@ -1108,6 +1110,79 @@
+     return dark;
+ }
+ 
++/* Debian: three modes. Light and dark as before; mixed is the light
++ * theme with the dark panel and dock (style=dark in [panel] of
++ * panel.conf and [dock] of dock.conf) and its own wallpaper, the dark
++ * one by default. Dark mode leaves the style keys alone, so leaving it
++ * goes back to light or mixed, whichever was in use. */
++enum { MODE_LIGHT, MODE_MIXED, MODE_DARK };
++static const char *mode_names[] = { "light", "mixed", "dark" };
++
++static int mode_parse(const char *s) {
++    return !strcmp(s, "dark") ? MODE_DARK : !strcmp(s, "mixed") ? MODE_MIXED : MODE_LIGHT;
++}
++
++/* style of the user's file, else of the first system one */
++static char *bar_style(const char *file, const char *grp) {
++    char *rel = g_build_filename(".config", "cocon", file, NULL);
++    char *u = home_path(rel);
++    GKeyFile *kf = g_key_file_new();
++    char *v = NULL;
++    if (g_key_file_load_from_file(kf, u, G_KEY_FILE_NONE, NULL))
++        v = g_key_file_get_string(kf, grp, "style", NULL);
++    g_key_file_free(kf);
++    const char * const *sys = g_get_system_config_dirs();
++    for (int i = 0; !v && sys[i]; i++) {
++        char *sp = g_build_filename(sys[i], "cocon", file, NULL);
++        kf = g_key_file_new();
++        if (g_key_file_load_from_file(kf, sp, G_KEY_FILE_NONE, NULL))
++            v = g_key_file_get_string(kf, grp, "style", NULL);
++        g_key_file_free(kf);
++        g_free(sp);
++    }
++    g_free(u);
++    g_free(rel);
++    if (v)
++        g_strstrip(v);
++    return v;
++}
++
++static gboolean bars_dark(void) {
++    char *v = bar_style("panel.conf", "panel");
++    gboolean dark = v && !strcmp(v, "dark");
++    g_free(v);
++    return dark;
++}
++
++static int mode_get(void) {
++    return theme_is_dark() ? MODE_DARK : bars_dark() ? MODE_MIXED : MODE_LIGHT;
++}
++
++/* style=dark or style=theme in the user's panel.conf and dock.conf;
++ * the panel and the dock watch their file and restyle at once */
++static void bars_set(gboolean dark) {
++    static const char *files[][2] = { { "panel.conf", "panel" }, { "dock.conf", "dock" } };
++    for (int i = 0; i < 2; i++) {
++        char *rel = g_build_filename(".config", "cocon", files[i][0], NULL);
++        char *u = home_path(rel);
++        GKeyFile *kf = g_key_file_new();
++        g_key_file_load_from_file(kf, u, G_KEY_FILE_KEEP_COMMENTS, NULL);
++        char *cur = bar_style(files[i][0], files[i][1]);
++        const char *want = dark ? "dark" : "theme";
++        if (!cur || strcmp(cur, want)) {
++            g_key_file_set_string(kf, files[i][1], "style", want);
++            char *d = g_path_get_dirname(u);
++            g_mkdir_with_parents(d, 0755);
++            g_key_file_save_to_file(kf, u, NULL);
++            g_free(d);
++        }
++        g_free(cur);
++        g_key_file_free(kf);
++        g_free(u);
++        g_free(rel);
++    }
++}
++
+ /* [desktop] keys of Cocon Files, saved per theme as <key>-dark and
+  * <key>-light in the same group */
+ static const char *desk_keys[] = { "wallpaper", "wallpaper-mode", "background" };
+@@ -1127,14 +1202,15 @@
+     return ok;
+ }
+ 
+-static void desk_switch(gboolean was_dark, gboolean dark) {
+-    const char *from = was_dark ? "dark" : "light";
+-    const char *to = dark ? "dark" : "light";
++static void desk_switch(int was, int mode) {
++    const char *from = mode_names[was];
++    const char *to = mode_names[mode];
++    gboolean dark = mode == MODE_DARK;
+     char *lf = home_path(".config/cocon/files.conf");
+     GKeyFile *kf = g_key_file_new();
+     g_key_file_load_from_file(kf, lf, G_KEY_FILE_KEEP_COMMENTS, NULL);
+ 
+-    if (was_dark == dark) {
++    if (was == mode) {
+         /* same theme again: the desktop in use is already this one,
+          * only a fresh account gets the default */
+         if (g_key_file_has_key(kf, "desktop", "wallpaper", NULL))
+@@ -1150,7 +1226,7 @@
+         }
+     }
+ 
+-    if (was_dark != dark && desk_slot_ok(kf, to)) {
++    if (was != mode && desk_slot_ok(kf, to)) {
+         for (int i = 0; i < 3; i++) {
+             char *k = g_strdup_printf("%s-%s", desk_keys[i], to);
+             char *v = g_key_file_get_string(kf, "desktop", k, NULL);
+@@ -1165,12 +1241,12 @@
+         char *dark_wall = home_path(".themes/SliTaz-Dark/wallpaper/slitaz-dark.jpg");
+         const char *wall = dark
+             ? (g_file_test(WALL_DARK, G_FILE_TEST_EXISTS) ? WALL_DARK : dark_wall)
+-            : WALL_LIGHT;
++            : mode == MODE_MIXED ? WALL_MIXED : WALL_LIGHT;
+         if (g_file_test(wall, G_FILE_TEST_EXISTS)) {
+             g_key_file_set_string(kf, "desktop", "wallpaper", wall);
+             g_key_file_set_string(kf, "desktop", "wallpaper-mode", "fill");
+             g_key_file_set_string(kf, "desktop", "background",
+-                dark ? DARK_DESK_BG : LIGHT_DESK_BG);
++                dark ? DARK_DESK_BG : mode == MODE_MIXED ? MIXED_DESK_BG : LIGHT_DESK_BG);
+         }
+         g_free(dark_wall);
+     }
+@@ -1423,12 +1499,15 @@
+     g_free(c);
+ }
+ 
+-static void theme_apply(gboolean dark) {
++static void theme_mode_apply(int mode) {
++    gboolean dark = mode == MODE_DARK;
+     char *T = theme_name(dark);
+     const char *I = dark ? ICONS_DARK : ICONS_LIGHT;
+-    /* read before settings.ini is rewritten: the wallpaper slots need
+-     * the theme we leave */
+-    gboolean was_dark = theme_is_dark();
++    /* read before settings.ini and the bars are rewritten: the
++     * wallpaper slots need the mode we leave */
++    int was = mode_get();
++    if (!dark)
++        bars_set(mode == MODE_MIXED);
+ 
+     /* GTK2 */
+     char *gtk2 = home_path(".gtkrc-2.0");
+@@ -1585,7 +1664,7 @@
+      * new theme, else the SliTaz default. */
+     char *lxf = g_find_program_in_path("cocon-files");
+     if (lxf)
+-        desk_switch(was_dark, dark);
++        desk_switch(was, mode);
+     g_free(lxf);
+ 
+     /* TazTerm: its own light/dark themes, new windows pick it up */
+@@ -1725,6 +1804,12 @@
+     cur = name;
+ }
+ 
++/* dark mode on or off: off goes back to light or mixed (the style of
++ * the bars, which dark mode keeps) */
++static void theme_apply(gboolean dark) {
++    theme_mode_apply(dark ? MODE_DARK : bars_dark() ? MODE_MIXED : MODE_LIGHT);
++}
++
+ /* Dark row follows the mode: moon/sun icon + one-line state blurb. */
+ static void dark_row_sync(gboolean dark) {
+     static int last = -1;
+@@ -2637,11 +2722,11 @@
+     build_ui();
+     refresh_stats();
+     debug_dump();
+-    /* staging test: COCON_CTRL_TEST_THEME=dark|light applies the theme
+-     * (honors $HOME, so HOME=/tmp/stage keeps the real home untouched). */
++    /* staging test: COCON_CTRL_TEST_THEME=dark|mixed|light applies the
++     * mode (honors $HOME, so HOME=/tmp/stage keeps the real home untouched). */
+     const char *tt = getenv("COCON_CTRL_TEST_THEME");
+-    if (tt && (!strcmp(tt, "dark") || !strcmp(tt, "light")))
+-        theme_apply(!strcmp(tt, "dark"));
++    if (tt && (!strcmp(tt, "dark") || !strcmp(tt, "light") || !strcmp(tt, "mixed")))
++        theme_mode_apply(mode_parse(tt));
+     g_timeout_add_seconds(POLL_S, on_poll, NULL);
+     if (g_daemon) {
+         pthread_t th;
+@@ -2670,9 +2755,9 @@
+             accent = g_strdup(argv[++i]);
+             continue;
+         }
+-        /* --theme dark|light: cocon-prefs (Appearance) uses this mode */
++        /* --theme light|mixed|dark: cocon-prefs (Appearance) uses this mode */
+         if (!strcmp(argv[i], "--theme") && i + 1 < argc) {
+-            theme = !strcmp(argv[++i], "dark");
++            theme = mode_parse(argv[++i]);
+             continue;
+         }
+         if (!strcmp(argv[i], "--toggle"))
+@@ -2696,14 +2781,14 @@
+         accent_save(strcmp(accent, "default") ? accent : NULL);
+         g_free(accent);
+         if (theme < 0)
+-            theme = theme_is_dark();
++            theme = mode_get();
+     }
+     if (theme >= 0) {
+-        theme_apply(theme);
+-        dark_row_sync(theme);
++        theme_mode_apply(theme);
++        dark_row_sync(theme == MODE_DARK);
+         if (g_sw_dark) {
+             g_syncing = TRUE;
+-            gtk_switch_set_active(GTK_SWITCH(g_sw_dark), theme);
++            gtk_switch_set_active(GTK_SWITCH(g_sw_dark), theme == MODE_DARK);
+             g_syncing = FALSE;
+         }
+         return 0;
+--- a/dock/README.md	2026-12-08 08:45:07.630459649 +0530
++++ b/dock/README.md	2026-12-08 08:43:44.506462249 +0530
+@@ -98,9 +98,9 @@
+ 
+ Look: `[dock] style=dark` uses the GTK theme's dark variant
+ (`gtk-dark.css`) in light mode too, like GNOME Shell's dash (default
+-`theme`: the theme's own colours). `background=#rrggbb` replaces the theme's
+-background colour and `opacity=` (0.3 to 1, default 0.92) sets its
+-translucency, seen only with a compositor.
++`theme`: the theme's own colours). With `style=dark`, `background=#rrggbb`
++replaces the dark variant's background colour; `opacity=` (0.3 to 1, default
++0.92) sets the translucency in both styles, seen only with a compositor.
+ 
+ Auto-hide: `[dock] autohide=true|false`. Default on at the bottom, off on the
+ left. Off keeps the bar on screen and reserves its edge with
+--- a/dock/src/cocon-dock.c	2026-12-08 08:45:07.630459649 +0530
++++ b/dock/src/cocon-dock.c	2026-12-08 08:53:46.430443421 +0530
+@@ -1158,8 +1158,9 @@
+     GdkRGBA bg, fg;
+     theme_rgba(ctx, "bg_color", "#14161a", &bg);
+     theme_rgba(ctx, "fg_color", "#ffffff", &fg);
++    /* Debian: background= is the colour of the dark style */
+     char *v = config_get("background");
+-    if (v && *v) {
++    if (dark && v && *v) {
+         GdkRGBA c;
+         if (gdk_rgba_parse(&c, v)) bg = c;
+     }
+@@ -1357,8 +1358,12 @@
+ static void on_conf_changed(GFileMonitor *m, GFile *f, GFile *o,
+         GFileMonitorEvent e, gpointer u) {
+     (void)m; (void)f; (void)o; (void)u;
++    /* Debian: RENAMED and MOVED_IN too: g_file_set_contents() (cocon-ctrl's
++     * mode switch) writes a temporary file and renames it over this one */
+     if (e == G_FILE_MONITOR_EVENT_CHANGED ||
+         e == G_FILE_MONITOR_EVENT_CREATED ||
++        e == G_FILE_MONITOR_EVENT_RENAMED ||
++        e == G_FILE_MONITOR_EVENT_MOVED_IN ||
+         e == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
+         if (g_theme_css) dock_theme_css(NULL);  /* style, colour, opacity */
+         gboolean left = config_load_left();
+--- a/files/src/cocon-files.c	2026-12-08 08:45:07.622459649 +0530
++++ b/files/src/cocon-files.c	2026-12-08 08:22:59.766501185 +0530
+@@ -5997,6 +5997,26 @@
+     return g_strdup(def);
+ }
+ 
++/* Debian: the light theme with the dark panel (style=dark in
++ * panel.conf, the user's or the system one) is cocon-ctrl's mixed mode,
++ * which has the dark wallpaper unless the flavor names another. */
++static gboolean bars_dark(void) {
++    char *v = NULL;
++    const char *files[] = { NULL, "/etc/xdg/cocon/panel.conf" };
++    char *u = g_build_filename(g_get_user_config_dir(), "cocon", "panel.conf", NULL);
++    files[0] = u;
++    for (int i = 0; i < 2 && !v; i++) {
++        GKeyFile *kf = g_key_file_new();
++        if (g_key_file_load_from_file(kf, files[i], G_KEY_FILE_NONE, NULL))
++            v = g_key_file_get_string(kf, "panel", "style", NULL);
++        g_key_file_free(kf);
++    }
++    gboolean dark = v && !strcmp(g_strstrip(v), "dark");
++    g_free(v);
++    g_free(u);
++    return dark;
++}
++
+ /* Fresh account: our own SliTaz wallpaper matching the GTK theme in use
+  * (SliTaz-Dark by default), the same values cocon-ctrl dark mode writes. */
+ static void desk_cfg_default(void) {
+@@ -6006,11 +6026,18 @@
+         g_object_get(s, "gtk-theme-name", &name, NULL);
+     gboolean dark = !name || strstr(name, "Dark") || strstr(name, "dark");
+     g_free(name);
+-    dcfg.wallpaper = dark ? flavor_get("wallpaper-dark", WALLDIR "/slitaz-dark.jpg")
+-                          : flavor_get("wallpaper-light", WALLDIR "/slitaz-light.jpg");
++    gboolean mixed = !dark && bars_dark();
++    char *wd = flavor_get("wallpaper-dark", WALLDIR "/slitaz-dark.jpg");
++    char *bd = flavor_get("background-dark", "#0b0d10");
++    dcfg.wallpaper = dark ? g_strdup(wd)
++                   : mixed ? flavor_get("wallpaper-mixed", wd)
++                   : flavor_get("wallpaper-light", WALLDIR "/slitaz-light.jpg");
+     dcfg.mode = WP_FILL;
+-    char *bg = dark ? flavor_get("background-dark", "#0b0d10")
+-                    : flavor_get("background-light", "#000000");
++    char *bg = dark ? g_strdup(bd)
++             : mixed ? flavor_get("background-mixed", bd)
++             : flavor_get("background-light", "#000000");
++    g_free(wd);
++    g_free(bd);
+     gdk_rgba_parse(&dcfg.color, bg);
+     g_free(bg);
+ }
+--- a/panel/README.md	2026-12-08 08:45:07.630459649 +0530
++++ b/panel/README.md	2026-12-08 08:43:44.506462249 +0530
+@@ -154,7 +154,8 @@
+ # theme = colours of the GTK theme; dark = its dark variant
+ # (gtk-dark.css) in light mode too, for the bar and its popups
+ style=theme
+-# fixed bar colour (#rrggbb), empty = the theme's background
++# bar colour of style=dark (#rrggbb), empty = the dark variant's
++# background; style=theme always uses the theme's own
+ background=
+ 
+ [clock]
+--- a/panel/src/cocon-panel.c	2026-12-08 08:45:07.630459649 +0530
++++ b/panel/src/cocon-panel.c	2026-12-08 08:53:30.254443927 +0530
+@@ -3521,7 +3521,9 @@
+     theme_rgba(ctx, "bg_color", "#14161a", &bg);
+     theme_rgba(ctx, "fg_color", "#eeeeee", &fg);
+     theme_rgba(ctx, "selected_bg_color", "#e8762b", &ac);
+-    if (g_bar_bg_set)
++    /* Debian: background= is the colour of the dark style; with
++     * style=theme (light mode) the bar keeps the theme's own */
++    if (g_bar_bg_set && g_dark)
+         bg = g_bar_bg;
+     g_accent = ac;
+     g_fgc = fg;
+@@ -3620,8 +3622,11 @@
+ static void on_conf_changed(GFileMonitor *m, GFile *f, GFile *o,
+                             GFileMonitorEvent ev, gpointer u) {
+     (void)m; (void)f; (void)o; (void)u;
++    /* Debian: RENAMED too: g_file_set_contents() (cocon-ctrl's mode
++     * switch) writes a temporary file and renames it over this one */
+     if (ev == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT || ev == G_FILE_MONITOR_EVENT_DELETED
+-        || ev == G_FILE_MONITOR_EVENT_CREATED || ev == G_FILE_MONITOR_EVENT_MOVED_IN)
++        || ev == G_FILE_MONITOR_EVENT_CREATED || ev == G_FILE_MONITOR_EVENT_MOVED_IN
++        || ev == G_FILE_MONITOR_EVENT_RENAMED)
+         reload();
+ }
+ 
+--- a/prefs/src/cocon-prefs.c	2026-12-08 08:45:07.622459649 +0530
++++ b/prefs/src/cocon-prefs.c	2026-12-08 08:22:45.306501637 +0530
+@@ -273,7 +273,12 @@
+ 
+ /* ---------- Appearance ---------- */
+ 
+-static GtkWidget *g_light_btn, *g_dark_btn;
++/* Debian: three modes, as in cocon-ctrl: light, mixed (the light theme
++ * with the dark panel, dock and wallpaper: style=dark in panel.conf)
++ * and dark. */
++enum { MODE_LIGHT, MODE_MIXED, MODE_DARK, N_MODES };
++static const char *mode_names[] = { "light", "mixed", "dark" };
++static GtkWidget *g_mode_btn[N_MODES];
+ 
+ static gboolean theme_is_dark(void) {
+     char *name = NULL;
+@@ -286,6 +291,28 @@
+     return dark;
+ }
+ 
++static gboolean bars_dark(void) {
++    char *path = user_conf("panel.conf"), *sys = g_build_filename(SYS_DIR, "panel.conf", NULL);
++    GKeyFile *kf = kf_open(path, sys);
++    char *v = g_key_file_get_string(kf, "panel", "style", NULL);
++    if (!v) {                     /* a user file without the key: the system one */
++        GKeyFile *sk = g_key_file_new();
++        if (g_key_file_load_from_file(sk, sys, G_KEY_FILE_NONE, NULL))
++            v = g_key_file_get_string(sk, "panel", "style", NULL);
++        g_key_file_free(sk);
++    }
++    gboolean dark = v && !strcmp(g_strstrip(v), "dark");
++    g_free(v);
++    g_key_file_free(kf);
++    g_free(sys);
++    g_free(path);
++    return dark;
++}
++
++static int mode_get(void) {
++    return theme_is_dark() ? MODE_DARK : bars_dark() ? MODE_MIXED : MODE_LIGHT;
++}
++
+ /* Accent: cocon-ctrl names the theme of an accent <theme>-<rrggbb>, the
+  * SliTaz orange keeps the plain name. The dots show the one in use. */
+ static struct { const char *hex, *name; } accents[] = {
+@@ -370,10 +397,10 @@
+ 
+ /* follows cocon-ctrl too: the theme reaches us through xsettings */
+ static void style_sync(void) {
+-    gboolean dark = theme_is_dark();
++    int m = mode_get();
+     g_syncing = TRUE;
+-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_dark_btn), dark);
+-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_light_btn), !dark);
++    for (int i = 0; i < N_MODES; i++)
++        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_mode_btn[i]), i == m);
+     g_syncing = FALSE;
+ }
+ 
+@@ -381,7 +408,7 @@
+ 
+ static void on_theme_notify(GObject *o, GParamSpec *ps, gpointer u) {
+     (void)o; (void)ps; (void)u;
+-    if (g_dark_btn) style_sync();
++    if (g_mode_btn[0]) style_sync();
+     accent_sync();
+     wall_sync();                          /* "(in use)" follows the mode */
+ }
+@@ -396,16 +423,20 @@
+         g_syncing = FALSE;
+         return;
+     }
+-    gboolean dark = GPOINTER_TO_INT(u);
++    int m = GPOINTER_TO_INT(u);
+     g_syncing = TRUE;
+-    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(dark ? g_light_btn : g_dark_btn), FALSE);
++    for (int i = 0; i < N_MODES; i++)
++        if (i != m)
++            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_mode_btn[i]), FALSE);
+     g_syncing = FALSE;
+-    spawn(dark ? "cocon-ctrl --theme dark" : "cocon-ctrl --theme light");
++    char *cmd = g_strdup_printf("cocon-ctrl --theme %s", mode_names[m]);
++    spawn(cmd);
++    g_free(cmd);
+ }
+ 
+ /* Wallpaper: one per mode. cocon-ctrl keeps the [desktop] keys of
+  * files.conf in use for the current mode and saves each mode in
+- * <key>-dark / <key>-light, swapped on a theme switch. The mode in use
++ * <key>-light / <key>-mixed / <key>-dark, swapped on a mode switch. The mode in use
+  * writes both (Cocon Files redraws at once), the other one only its
+  * slot. All three keys of a mode are written together: ctrl takes a slot
+  * only when its image exists or its placement is "color". */
+@@ -414,40 +445,48 @@
+ static const char *wall_modes[] = { "fill", "fit", "center", "tile", "stretch", "color" };
+ 
+ typedef struct {
+-    gboolean dark;
++    int look;                         /* MODE_* */
+     GtkWidget *file, *mode, *bg, *title;
+ } Wall;
+-static Wall g_walls[2];               /* [0] light, [1] dark */
++static Wall g_walls[N_MODES];
+ 
+ static char *wall_key(const Wall *w, int i, gboolean slot) {
+-    return slot ? g_strdup_printf("%s-%s", wall_keys[i], w->dark ? "dark" : "light")
++    return slot ? g_strdup_printf("%s-%s", wall_keys[i], mode_names[w->look])
+                 : g_strdup(wall_keys[i]);
+ }
+ 
+ /* the mode in use reads the live keys, the other its slot; packaged
+  * defaults (ctrl's) when unset */
+ static char *wall_get(GKeyFile *kf, const Wall *w, int i) {
+-    gboolean slot = w->dark != theme_is_dark();
++    gboolean slot = w->look != mode_get();
+     char *k = wall_key(w, i, slot);
+     char *v = g_key_file_get_string(kf, "desktop", k, NULL);
+     g_free(k);
+     if (v && *v) return v;
+     g_free(v);
+-    if (i == 0) return g_strdup(w->dark
+-        ? flavor("wallpaper-dark", WALL_DIR "/slitaz-dark.jpg")
++    const char *wd = flavor("wallpaper-dark", WALL_DIR "/slitaz-dark.jpg");
++    const char *bd = flavor("background-dark", "#0b0d10");
++    if (i == 0) return g_strdup(w->look == MODE_DARK ? wd
++        : w->look == MODE_MIXED ? flavor("wallpaper-mixed", wd)
+         : flavor("wallpaper-light", WALL_DIR "/slitaz-light.jpg"));
+     if (i == 1) return g_strdup("fill");
+-    return g_strdup(w->dark ? flavor("background-dark", "#0b0d10")
+-                            : flavor("background-light", "#000000"));
++    return g_strdup(w->look == MODE_DARK ? bd
++        : w->look == MODE_MIXED ? flavor("background-mixed", bd)
++        : flavor("background-light", "#000000"));
+ }
+ 
+ static void wall_sync(void) {
+     if (!g_walls[0].file) return;
+     char *path = user_conf("files.conf"), *sys = g_build_filename(SYS_DIR, "files.conf", NULL);
+     GKeyFile *kf = kf_open(path, sys);
+-    gboolean dark = theme_is_dark();
++    int cur = mode_get();
++    static const char *titles[N_MODES][2] = {
++        { N_("Light mode"), N_("Light mode (in use)") },
++        { N_("Mixed mode"), N_("Mixed mode (in use)") },
++        { N_("Dark mode"), N_("Dark mode (in use)") },
++    };
+     g_syncing = TRUE;
+-    for (int n = 0; n < 2; n++) {
++    for (int n = 0; n < N_MODES; n++) {
+         Wall *w = &g_walls[n];
+         char *v = wall_get(kf, w, 0);
+         if (g_file_test(v, G_FILE_TEST_EXISTS))
+@@ -464,9 +503,7 @@
+         if (!gdk_rgba_parse(&rgba, v)) gdk_rgba_parse(&rgba, "#000000");
+         gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(w->bg), &rgba);
+         g_free(v);
+-        gtk_label_set_text(GTK_LABEL(w->title), w->dark == dark
+-            ? (w->dark ? _("Dark mode (in use)") : _("Light mode (in use)"))
+-            : (w->dark ? _("Dark mode") : _("Light mode")));
++        gtk_label_set_text(GTK_LABEL(w->title), _(titles[w->look][w->look == cur]));
+     }
+     g_syncing = FALSE;
+     g_key_file_free(kf);
+@@ -485,7 +522,7 @@
+                            (int)(c.green * 255 + .5), (int)(c.blue * 255 + .5));
+     char *path = user_conf("files.conf"), *sys = g_build_filename(SYS_DIR, "files.conf", NULL);
+     GKeyFile *kf = kf_open(path, sys);
+-    gboolean live = w->dark == theme_is_dark();
++    gboolean live = w->look == mode_get();
+     for (int i = 0; i < 3; i++) {
+         if (!v[i]) continue;
+         char *k = wall_key(w, i, TRUE);
+@@ -724,25 +761,40 @@
+         GtkWidget *list = section(box, _("Style"));
+         GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+         gtk_style_context_add_class(gtk_widget_get_style_context(bb), "linked");
+-        g_light_btn = gtk_toggle_button_new_with_label(_("Light"));
+-        g_dark_btn = gtk_toggle_button_new_with_label(_("Dark"));
+-        gtk_box_pack_start(GTK_BOX(bb), g_light_btn, FALSE, FALSE, 0);
+-        gtk_box_pack_start(GTK_BOX(bb), g_dark_btn, FALSE, FALSE, 0);
++        static const char *labels[N_MODES] = { N_("Light"), N_("Mixed"), N_("Dark") };
++        static const char *tips[N_MODES] = {
++            N_("Light windows, panel and dock"),
++            N_("Light windows with a dark panel, dock and wallpaper"),
++            N_("Dark windows, panel and dock"),
++        };
++        for (int i = 0; i < N_MODES; i++) {
++            g_mode_btn[i] = gtk_toggle_button_new_with_label(_(labels[i]));
++            gtk_widget_set_tooltip_text(g_mode_btn[i], _(tips[i]));
++            gtk_box_pack_start(GTK_BOX(bb), g_mode_btn[i], FALSE, FALSE, 0);
++        }
+         style_sync();
+-        g_signal_connect(g_light_btn, "toggled", G_CALLBACK(on_style), GINT_TO_POINTER(0));
+-        g_signal_connect(g_dark_btn, "toggled", G_CALLBACK(on_style), GINT_TO_POINTER(1));
++        for (int i = 0; i < N_MODES; i++)
++            g_signal_connect(g_mode_btn[i], "toggled", G_CALLBACK(on_style), GINT_TO_POINTER(i));
+         g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+                          G_CALLBACK(on_theme_notify), NULL);
++        /* light <-> mixed keeps the GTK theme: follow the panel style */
++        char *pp = user_conf("panel.conf");
++        GFile *pf = g_file_new_for_path(pp);
++        GFileMonitor *pm = g_file_monitor_file(pf, G_FILE_MONITOR_NONE, NULL, NULL);
++        if (pm) g_signal_connect_swapped(pm, "changed", G_CALLBACK(on_theme_notify), NULL);
++        g_object_unref(pf);
++        g_free(pp);
+         row(list, _("Mode"), _("Windows, icons, panel and terminals"), bb);
+         row(list, _("Accent"), _("Selections, menus and highlights"), accent_dots());
+     }
+ 
+     if (have("cocon-files")) {
+-        g_walls[1].dark = TRUE;
+-        wall_section(box, &g_walls[1]);
+-        wall_section(box, &g_walls[0]);
++        for (int n = 0; n < N_MODES; n++) {
++            g_walls[n].look = n;
++            wall_section(box, &g_walls[n]);
++        }
+         wall_sync();
+-        for (int n = 0; n < 2; n++) {
++        for (int n = 0; n < N_MODES; n++) {
+             g_signal_connect(g_walls[n].file, "file-set", G_CALLBACK(on_wall_changed), &g_walls[n]);
+             g_signal_connect(g_walls[n].mode, "changed", G_CALLBACK(on_wall_changed), &g_walls[n]);
+             g_signal_connect(g_walls[n].bg, "color-set", G_CALLBACK(on_wall_changed), &g_walls[n]);

@@ -37,7 +37,7 @@ Depends: ${shlibs:Depends},
 Recommends: obconf,
             hicolor-icon-theme,
             xinput,
-            gnome-terminal | x-terminal-emulator,
+            xfce4-terminal | x-terminal-emulator,
             lxpolkit,
             libpam-systemd,
             sudo | doas

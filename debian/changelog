@@ -1,3 +1,15 @@
+cocon (0~hg20261205.r232-12) unstable; urgency=medium
+
+  * Add patch 0019: mixed mode. cocon-ctrl --theme light|mixed|dark;
+    mixed is the light theme with the dark panel, dock and wallpaper.
+    Settings > Appearance shows Light, Mixed and Dark and one wallpaper
+    per mode; the dark mode switch of the quick settings goes back to
+    light or mixed.
+  * Recommend xfce4-terminal instead of gnome-terminal as the terminal:
+    GNOME Terminal only shows in GNOME.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 08:31:48 +0530
+
 cocon (0~hg20261205.r232-11) unstable; urgency=medium
 
   * Add patch 0018: cocon-dash opens at its final layout. The window is
