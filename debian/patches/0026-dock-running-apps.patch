@@ -1,0 +1,490 @@
+Description: cocon-dock lists the running apps; cocon-panel can leave the window list to it
+ cocon-dock (daemon mode) reads _NET_CLIENT_LIST_STACKING: every app with
+ windows gets a dot per window (two at most) at the bar's outer edge, the
+ focused one a highlight, and running apps that are not favorites come
+ after a separator. A click raises the app's top window (switching
+ desktop if needed); on the focused app it cycles its windows, or
+ minimizes the only one. Middle click or Ctrl+click opens a new window;
+ the right-click menu gains New Window and Add to Favorites. Windows are
+ matched by WM_CLASS against StartupWMClass, the desktop-id and the
+ executable. SIZE_MIN/SIZE_MAX are renamed: Xutil.h brings stdint's.
+ .
+ cocon-panel: [windows] list=false (read key by key, the flavor's value
+ holds under a user panel.conf) hides the window buttons.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+--- a/dock/src/cocon-dock.c	2026-12-08 14:04:50.409859602 +0530
++++ b/dock/src/cocon-dock.c	2026-12-08 23:44:49.636771064 +0530
+@@ -7,6 +7,12 @@
+  *   current desktop, hidden otherwise; touching the bottom edge with the
+  *   pointer reveals it. Pure overlay: no strut, maximized windows keep
+  *   their geometry (EWMH polling over Xlib, no extra dependency).
++ * - Running apps (daemon mode): a dot per window (two at most) at the
++ *   outer edge, the focused app highlighted, running apps that are not
++ *   favorites after a separator. Click: the app's top window comes up;
++ *   on the focused app, its next window, or down to the task bar when it
++ *   has only one. Middle click or Ctrl+click: a new window. Windows are
++ *   matched to apps by WM_CLASS (StartupWMClass, desktop-id, executable).
+  * - Single-instance via GtkApplication: `cocon-dock --toggle` etc.
+  * - `cocon-dock --daemon`: background + autohide loop (XDG autostart).
+  * - Settings (on/off, icon size, favorites) are in cocon-prefs, page Dock:
+@@ -35,6 +41,7 @@
+ #include <malloc.h>
+ #include <X11/Xlib.h>
+ #include <X11/Xatom.h>
++#include <X11/Xutil.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
+@@ -53,8 +60,8 @@
+ #define HOLD_PX 140         /* dock zone: pointer this close to bottom keeps it */
+ #define HOLD_MS 2500        /* grace period after the pointer leaves the zone */
+ #define CLICK_HOLD_MS 600   /* bridge launch flicker after an icon click */
+-#define SIZE_MIN 32
+-#define SIZE_MAX 96
++#define ICON_SIZE_MIN 32
++#define ICON_SIZE_MAX 96
+ #define SIZE_DEFAULT 48
+ 
+ typedef struct {
+@@ -64,6 +71,9 @@
+     char      *comment;
+     GIcon     *icon;        /* owned ref (may be NULL) */
+     GtkWidget *btn;         /* dock button (our ref while attached) */
++    int        nwin;        /* its windows open now (running apps) */
++    Window     wins[16];    /* those windows, bottom to top of the stack */
++    gboolean   focused;     /* one of them has the focus */
+ } CoconFav;
+ 
+ /* Last resort when no favorites file exists (same list as
+@@ -106,6 +116,9 @@
+ static guint g_fav_debounce = 0; /* coalesce monitor event bursts */
+ static guint g_apps_debounce = 0; /* same, for installed apps changes */
+ static void prefs_show(void);
++static gboolean app_click(CoconFav *a);
++static GPtrArray *g_running;        /* CoconFav* with windows, not favorites (borrowed) */
++static void running_forget(void);
+ static void dock_position(void);
+ static gboolean mapped_in_x(void);
+ static void dock_shape(void);
+@@ -294,7 +307,7 @@
+ /* ---------- icon size: --size > env > dock.conf > 48 ---------- */
+ 
+ static int clamp_size(int s) {
+-    return CLAMP(s, SIZE_MIN, SIZE_MAX);
++    return CLAMP(s, ICON_SIZE_MIN, ICON_SIZE_MAX);
+ }
+ 
+ /* A [dock] key (new string, stripped) from the user's dock.conf, else
+@@ -492,9 +505,25 @@
+      * hovering the bar extends via the zone refresh anyway. */
+     g_hold_until = g_get_monotonic_time() + (gint64)CLICK_HOLD_MS * 1000;
+     g_pending_hide = TRUE;
++    /* running: its window comes up (or goes down, see app_click);
++     * Ctrl+click opens a new window as before */
++    GdkModifierType mods = 0;
++    gtk_get_current_event_state(&mods);
++    if (!(mods & GDK_CONTROL_MASK) && app_click((CoconFav *)u))
++        return;
++    launch_fav((CoconFav *)u);
++}
++
++/* middle click: always a new window */
++static gboolean on_btn_release(GtkWidget *w, GdkEventButton *e, gpointer u) {
++    (void)w;
++    if (e->button != 2) return FALSE;
+     launch_fav((CoconFav *)u);
++    return TRUE;
+ }
+ 
++static void fav_add_cb(CoconFav *a) { favorites_add(a->id); }
++
+ /* Right-click a dock icon: remove it from favorites. */
+ static gboolean on_btn_press(GtkWidget *w, GdkEventButton *e, gpointer u) {
+     (void)w;
+@@ -505,11 +534,22 @@
+     g_signal_connect_swapped(prefs, "activate", G_CALLBACK(prefs_show), NULL);
+     gtk_container_add(GTK_CONTAINER(menu), prefs);
+     gtk_container_add(GTK_CONTAINER(menu), gtk_separator_menu_item_new());
+-    char *label = g_strdup_printf(_("Remove '%s' from favorites"), a->name);
+-    GtkWidget *item = gtk_menu_item_new_with_label(label);
+-    g_free(label);
+-    g_signal_connect_swapped(item, "activate",
+-        G_CALLBACK(favorites_remove), a->id);
++    if (a->nwin) {
++        GtkWidget *nw = gtk_menu_item_new_with_label(_("New Window"));
++        g_signal_connect_swapped(nw, "activate", G_CALLBACK(launch_fav), a);
++        gtk_container_add(GTK_CONTAINER(menu), nw);
++    }
++    GtkWidget *item;
++    if (favorites_has(a->id)) {
++        char *label = g_strdup_printf(_("Remove '%s' from favorites"), a->name);
++        item = gtk_menu_item_new_with_label(label);
++        g_free(label);
++        g_signal_connect_swapped(item, "activate",
++            G_CALLBACK(favorites_remove), a->id);
++    } else {
++        item = gtk_menu_item_new_with_label(_("Add to Favorites"));
++        g_signal_connect_swapped(item, "activate", G_CALLBACK(fav_add_cb), a);
++    }
+     gtk_container_add(GTK_CONTAINER(menu), item);
+     gtk_widget_show_all(menu);
+     /* One-shot menu: destroy it once dismissed (chosen or cancelled). */
+@@ -557,7 +597,26 @@
+         gtk_image_set_pixel_size(GTK_IMAGE(img), g_icon_size);
+     }
+     if (raw) g_object_unref(raw);
+-    gtk_container_add(GTK_CONTAINER(btn), img);
++    /* running: one dot per window (two at most) at the outer edge, as
++     * GNOME's dash; the focused app's button is highlighted */
++    GtkWidget *ov = gtk_overlay_new();
++    gtk_container_add(GTK_CONTAINER(ov), img);
++    if (a->nwin) {
++        GtkWidget *dots = gtk_box_new(g_left ? GTK_ORIENTATION_VERTICAL
++                                             : GTK_ORIENTATION_HORIZONTAL, 3);
++        gtk_widget_set_halign(dots, g_left ? GTK_ALIGN_START : GTK_ALIGN_CENTER);
++        gtk_widget_set_valign(dots, g_left ? GTK_ALIGN_CENTER : GTK_ALIGN_END);
++        for (int i = 0; i < MIN(a->nwin, 2); i++) {
++            GtkWidget *d = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++            gtk_style_context_add_class(gtk_widget_get_style_context(d), "run-dot");
++            gtk_box_pack_start(GTK_BOX(dots), d, FALSE, FALSE, 0);
++        }
++        gtk_overlay_add_overlay(GTK_OVERLAY(ov), dots);
++        gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(ov), dots, TRUE);
++    }
++    if (a->focused)
++        gtk_style_context_add_class(gtk_widget_get_style_context(btn), "focused");
++    gtk_container_add(GTK_CONTAINER(btn), ov);
+     char *tip = a->comment[0] ? g_strdup_printf("%s\n%s", a->name, a->comment)
+                               : g_strdup(a->name);
+     gtk_widget_set_tooltip_text(btn, tip);
+@@ -565,6 +624,7 @@
+     gtk_widget_set_can_focus(btn, FALSE);
+     g_signal_connect(btn, "clicked", G_CALLBACK(on_btn_clicked), a);
+     g_signal_connect(btn, "button-press-event", G_CALLBACK(on_btn_press), a);
++    g_signal_connect(btn, "button-release-event", G_CALLBACK(on_btn_release), a);
+     return btn;
+ }
+ 
+@@ -586,6 +646,22 @@
+         g_object_ref_sink(a->btn);
+         gtk_container_add(GTK_CONTAINER(g_box), a->btn);
+     }
++    /* running apps that are not favorites, after a separator */
++    gboolean sep = FALSE;
++    for (guint i = 0; g_running && i < g_running->len; i++) {
++        CoconFav *a = g_running->pdata[i];
++        if (a->btn) continue;
++        if (!sep && g_order->len) {
++            GtkWidget *s = gtk_separator_new(g_left ? GTK_ORIENTATION_HORIZONTAL
++                                                    : GTK_ORIENTATION_VERTICAL);
++            gtk_style_context_add_class(gtk_widget_get_style_context(s), "run-sep");
++            gtk_container_add(GTK_CONTAINER(g_box), s);
++            sep = TRUE;
++        }
++        a->btn = make_btn(a);
++        g_object_ref_sink(a->btn);
++        gtk_container_add(GTK_CONTAINER(g_box), a->btn);
++    }
+     gtk_widget_show_all(g_box);
+     apps_btn_build();
+     dock_position();
+@@ -993,9 +1069,211 @@
+     return y >= g.y + g.height - HOLD_PX;
+ }
+ 
++/* ---------- running apps ---------- */
++
++/* Windows listed for the user (as a task bar would): normal, not
++ * transient, not skip-taskbar, not ourselves. */
++static gboolean window_listed(Window w) {
++    if (w == self_xid()) return FALSE;
++    Window tf = None;
++    if (XGetTransientForHint(g_xdpy, w, &tf) && tf) return FALSE;
++    if (window_has_state(w, "_NET_WM_STATE_SKIP_TASKBAR")) return FALSE;
++    Atom prop = xa("_NET_WM_WINDOW_TYPE");
++    Atom actual = None;
++    int fmt = 0;
++    unsigned long n = 0, extra = 0;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(g_xdpy, w, prop, 0, 32, False, XA_ATOM,
++            &actual, &fmt, &n, &extra, &data) != Success || !data)
++        return TRUE;
++    gboolean ok = n == 0 || ((Atom *)data)[0] == xa("_NET_WM_WINDOW_TYPE_NORMAL");
++    XFree(data);
++    return ok;
++}
++
++static gboolean name_is(const char *a, const char *b) {
++    return a && b && *a && !g_ascii_strcasecmp(a, b);
++}
++
++/* The app of a window, from its WM_CLASS: StartupWMClass first, then the
++ * desktop-id ("org.gnome.Terminal.desktop": also its last part), then the
++ * executable's name. NULL when no visible app matches. */
++static CoconFav *app_of_class(const char *res_name, const char *res_class) {
++    for (guint i = 0; i < g_apps->len; i++) {
++        CoconFav *a = g_apps->pdata[i];
++        const char *wm = g_desktop_app_info_get_startup_wm_class(
++            G_DESKTOP_APP_INFO(a->info));
++        if (name_is(wm, res_class) || name_is(wm, res_name))
++            return a;
++    }
++    for (guint i = 0; i < g_apps->len; i++) {
++        CoconFav *a = g_apps->pdata[i];
++        char *base = g_strndup(a->id, strlen(a->id) - (g_str_has_suffix(a->id,
++            ".desktop") ? 8 : 0));
++        const char *dot = strrchr(base, '.');
++        gboolean hit = name_is(base, res_class) || name_is(base, res_name)
++            || (dot && (name_is(dot + 1, res_class) || name_is(dot + 1, res_name)));
++        g_free(base);
++        if (hit) return a;
++    }
++    for (guint i = 0; i < g_apps->len; i++) {
++        CoconFav *a = g_apps->pdata[i];
++        const char *exe = g_app_info_get_executable(a->info);
++        if (!exe) continue;
++        char *b = g_path_get_basename(exe);
++        gboolean hit = name_is(b, res_name) || name_is(b, res_class);
++        g_free(b);
++        if (hit) return a;
++    }
++    return NULL;
++}
++
++static GHashTable *g_win_app;   /* Window -> CoconFav* (NULL: none), cache */
++static char *g_run_sig;         /* what the bar shows, to rebuild on change */
++
++/* the app list is reloaded: drop every pointer into the old one; the
++ * next poll matches the windows again and rebuilds the bar */
++static void running_forget(void) {
++    if (g_win_app) g_hash_table_remove_all(g_win_app);
++    if (g_running) g_ptr_array_set_size(g_running, 0);
++    g_clear_pointer(&g_run_sig, g_free);
++}
++
++static CoconFav *app_of_window(Window w) {
++    gpointer v;
++    if (g_win_app && g_hash_table_lookup_extended(g_win_app, GSIZE_TO_POINTER(w), NULL, &v))
++        return v;
++    XClassHint ch = { 0 };
++    CoconFav *a = NULL;
++    if (XGetClassHint(g_xdpy, w, &ch)) {
++        a = app_of_class(ch.res_name, ch.res_class);
++        if (ch.res_name) XFree(ch.res_name);
++        if (ch.res_class) XFree(ch.res_class);
++    }
++    if (!g_win_app) g_win_app = g_hash_table_new(NULL, NULL);
++    g_hash_table_insert(g_win_app, GSIZE_TO_POINTER(w), a);
++    return a;
++}
++
++static Window active_window(void) {
++    Atom actual = None;
++    int fmt = 0;
++    unsigned long n = 0, extra = 0;
++    unsigned char *data = NULL;
++    Window w = None;
++    if (XGetWindowProperty(g_xdpy, DefaultRootWindow(g_xdpy),
++            xa("_NET_ACTIVE_WINDOW"), 0, 1, False, XA_WINDOW, &actual, &fmt,
++            &n, &extra, &data) == Success && data) {
++        if (n) w = *(Window *)data;
++        XFree(data);
++    }
++    return w;
++}
++
++/* Who runs what: every app's windows, the running apps that are not
++ * favorites; the bar is rebuilt when that changes. */
++static void running_scan(void) {
++    if (!g_xdpy || !g_apps) return;
++    Atom actual = None;
++    int fmt = 0;
++    unsigned long n = 0, extra = 0;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(g_xdpy, DefaultRootWindow(g_xdpy),
++            xa("_NET_CLIENT_LIST_STACKING"), 0, 1024, False, XA_WINDOW,
++            &actual, &fmt, &n, &extra, &data) != Success)
++        data = NULL;
++    Window *wins = (Window *)data;
++    for (guint i = 0; i < g_apps->len; i++) {
++        CoconFav *a = g_apps->pdata[i];
++        a->nwin = 0;
++        a->focused = FALSE;
++    }
++    if (!g_running) g_running = g_ptr_array_new();
++    g_ptr_array_set_size(g_running, 0);
++    Window act = active_window();
++    GHashTable *seen = g_hash_table_new(NULL, NULL);
++    for (unsigned long i = 0; wins && i < n; i++) {
++        g_hash_table_add(seen, GSIZE_TO_POINTER(wins[i]));
++        if (!window_listed(wins[i])) continue;
++        CoconFav *a = app_of_window(wins[i]);
++        if (!a) continue;
++        if (a->nwin < (int)G_N_ELEMENTS(a->wins))
++            a->wins[a->nwin++] = wins[i];
++        if (wins[i] == act) a->focused = TRUE;
++        if (a->nwin == 1 && !favorites_has(a->id)
++            && !g_ptr_array_find(g_order, a, NULL))
++            g_ptr_array_add(g_running, a);
++    }
++    if (data) XFree(data);
++    /* forget closed windows (their XIDs come back for other windows) */
++    if (g_win_app) {
++        GHashTableIter it;
++        gpointer k;
++        g_hash_table_iter_init(&it, g_win_app);
++        while (g_hash_table_iter_next(&it, &k, NULL))
++            if (!g_hash_table_contains(seen, k))
++                g_hash_table_iter_remove(&it);
++    }
++    g_hash_table_destroy(seen);
++
++    GString *sig = g_string_new(NULL);
++    for (guint i = 0; i < g_order->len; i++) {
++        CoconFav *a = g_order->pdata[i];
++        g_string_append_printf(sig, "%d%d,", MIN(a->nwin, 2), a->focused);
++    }
++    for (guint i = 0; i < g_running->len; i++) {
++        CoconFav *a = g_running->pdata[i];
++        g_string_append_printf(sig, "%s:%d%d,", a->id, MIN(a->nwin, 2), a->focused);
++    }
++    if (g_strcmp0(sig->str, g_run_sig)) {
++        g_free(g_run_sig);
++        g_run_sig = g_string_free(sig, FALSE);
++        rebuild_dock();
++    } else {
++        g_string_free(sig, TRUE);
++    }
++}
++
++static void send_root_message(Window w, const char *type, long d0, long d1) {
++    XEvent ev = { 0 };
++    ev.xclient.type = ClientMessage;
++    ev.xclient.window = w;
++    ev.xclient.message_type = xa(type);
++    ev.xclient.format = 32;
++    ev.xclient.data.l[0] = d0;
++    ev.xclient.data.l[1] = d1;
++    XSendEvent(g_xdpy, DefaultRootWindow(g_xdpy), False,
++        SubstructureRedirectMask | SubstructureNotifyMask, &ev);
++}
++
++/* A click on a running app: its top window comes up (on its desktop);
++ * already focused: the next of its windows, or down to the task bar when
++ * it has one. FALSE: not running, launch it. */
++static gboolean app_click(CoconFav *a) {
++    if (!g_xdpy || !a->nwin) return FALSE;
++    Window act = active_window(), w = a->wins[a->nwin - 1];
++    if (a->focused && act) {
++        if (a->nwin == 1) {
++            XIconifyWindow(g_xdpy, act, DefaultScreen(g_xdpy));
++            XFlush(g_xdpy);
++            return TRUE;
++        }
++        w = a->wins[0];     /* the bottom one: cycles through them all */
++    }
++    unsigned long cur = cur_desktop(), d = window_desktop(w, cur);
++    if (d != cur && d != 0xFFFFFFFFUL)
++        send_root_message(DefaultRootWindow(g_xdpy), "_NET_CURRENT_DESKTOP",
++                          (long)d, CurrentTime);
++    send_root_message(w, "_NET_ACTIVE_WINDOW", 2,
++                      gtk_get_current_event_time());
++    XFlush(g_xdpy);
++    return TRUE;
++}
++
+ static gboolean poll_cb(gpointer u) {
+     (void)u;
+     if (!g_daemon) return G_SOURCE_CONTINUE;
++    running_scan();
+     if (!g_autohide) {
+         /* Always on screen (strut reserved), except over a fullscreen app. */
+         if (has_fullscreen_on_current()) {
+@@ -1174,9 +1452,17 @@
+     char *css = g_strdup_printf(
+         "#cocon-dock { background: rgba(%d,%d,%d,%s); border-radius: %dpx; }"
+         "#cocon-dock button { border-radius: %dpx; }"
+-        "#cocon-dock button:hover { background: rgba(%d,%d,%d,0.12); }",
++        "#cocon-dock button:hover { background: rgba(%d,%d,%d,0.12); }"
++        "#cocon-dock button.focused { background: rgba(%d,%d,%d,0.16); }"
++        "#cocon-dock .run-dot { min-width: 4px; min-height: 4px; border-radius: 2px;"
++        "  background: rgba(%d,%d,%d,0.85); }"
++        "#cocon-dock separator.run-sep { background: rgba(%d,%d,%d,0.22);"
++        "  min-width: 1px; min-height: 1px; margin: 2px 6px; }",
+         (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255), a,
+         g_left ? 0 : CORNER_R, dock_radius(),
++        (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
++        (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
++        (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+     g_free(css);
+@@ -1339,6 +1625,7 @@
+     for (GList *l = kids; l; l = l->next)
+         gtk_container_remove(GTK_CONTAINER(g_box), GTK_WIDGET(l->data));
+     g_list_free(kids);
++    running_forget();   /* it points into g_apps */
+     g_ptr_array_free(g_order, TRUE);
+     g_ptr_array_free(g_apps, TRUE);
+     load_apps();
+--- a/panel/src/cocon-panel.c	2026-12-08 21:37:24.701010201 +0530
++++ b/panel/src/cocon-panel.c	2026-12-08 23:24:07.296809925 +0530
+@@ -78,6 +78,7 @@
+     gboolean  weeks;         /* week numbers in the calendar */
+     gboolean  clock_right;   /* clock at the right end, else centered */
+     gboolean  titles;        /* window titles, else icons only */
++    gboolean list;           /* [windows] list=false: no window buttons (a dock lists them) */
+     gboolean  all_desktops;  /* list windows of every desktop */
+     gboolean  notify_enabled; /* own org.freedesktop.Notifications */
+     int       notify_timeout; /* seconds, popups without their own */
+@@ -156,18 +157,22 @@
+ 
+ /* [panel] key from the user's panel.conf, else from SYS_CONF: the
+  * look keys hold even when the user's file was written before them */
+-static char *panel_key(GKeyFile *user, const char *key) {
+-    char *v = g_key_file_get_string(user, "panel", key, NULL);
++static char *group_key(GKeyFile *user, const char *group, const char *key) {
++    char *v = g_key_file_get_string(user, group, key, NULL);
+     if (!v) {
+         GKeyFile *sys = g_key_file_new();
+         if (g_key_file_load_from_file(sys, SYS_CONF, G_KEY_FILE_NONE, NULL))
+-            v = g_key_file_get_string(sys, "panel", key, NULL);
++            v = g_key_file_get_string(sys, group, key, NULL);
+         g_key_file_free(sys);
+     }
+     if (v) g_strstrip(v);
+     return v;
+ }
+ 
++static char *panel_key(GKeyFile *user, const char *key) {
++    return group_key(user, "panel", key);
++}
++
+ static void config_load(void) {
+     GKeyFile *kf = g_key_file_new();
+     char *path = user_conf();
+@@ -189,6 +194,10 @@
+     }
+     g_cfg.titles = kf_bool(kf, "windows", "titles", TRUE);
+     g_cfg.all_desktops = kf_bool(kf, "windows", "all-desktops", FALSE);
++    /* read key by key too: a flavor whose dock lists the windows */
++    char *wl = group_key(kf, "windows", "list");
++    g_cfg.list = !wl || !(!g_ascii_strcasecmp(wl, "false") || !strcmp(wl, "0"));
++    g_free(wl);
+     g_cfg.notify_enabled = kf_bool(kf, "notify", "enabled", TRUE);
+     g_cfg.notify_timeout = CLAMP(kf_int(kf, "notify", "timeout", 5), 1, 60);
+     char *style = panel_key(kf, "style");
+@@ -3411,6 +3420,10 @@
+      * is also its minimum, the buttons would no longer shrink. */
+     gtk_box_set_homogeneous(GTK_BOX(p->tasks), TRUE);
+     gtk_box_pack_start(GTK_BOX(start), p->tasks, FALSE, FALSE, 0);
++    if (!g_cfg.list) {
++        gtk_widget_set_no_show_all(p->tasks, TRUE);
++        gtk_widget_hide(p->tasks);
++    }
+     gtk_box_pack_start(GTK_BOX(bar), sev, FALSE, FALSE, 0);
+ 
+     /* clock: at the exact middle, or at the right end after the status */
