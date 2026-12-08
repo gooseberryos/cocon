@@ -1,0 +1,894 @@
+Description: cocon-dash: overview of windows and desktops
+ Super and a three-finger swipe up open the overview, like GNOME's
+ Activities: thumbnails of the current desktop's windows (XComposite),
+ topmost first, and a strip of desktop buttons. A click switches to the
+ window, its x button closes it; a desktop button switches desktop.
+ Typing searches the applications. A second swipe up opens the app grid;
+ swipes down go back to the overview, then close. --toggle, --show, the
+ dock's Show Applications and the panel's button open the app grid.
+ .
+ The overview is drawn on the dimmed wallpaper (the desktop window's
+ picture), so the real windows stay hidden behind it; the thumbnails
+ are sized to fill the screen, and the
+ desktop strip shows a small picture of each desktop: the wallpaper and
+ its windows at their places, the current desktop ringed in the accent.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff -ruN base/dash/README.md cocon-0~hg20261205.r232/dash/README.md
+--- a/dash/README.md	2026-12-08 14:04:50.397859602 +0530
++++ b/dash/README.md	2026-12-08 14:04:54.705859467 +0530
+@@ -48,10 +48,26 @@
+ ./src/cocon-dash --hide     # hide
+ ./src/cocon-dash --daemon   # background + Super key (default via autostart)
+ ./src/cocon-dash --quit     # quit the instance
+-./src/cocon-dash --swipe-up    # touchpad swipe up (cocon-gestures): show
+-./src/cocon-dash --swipe-down  # touchpad swipe down (cocon-gestures): hide
++./src/cocon-dash --overview    # the overview (windows and desktops)
++./src/cocon-dash --swipe-up    # touchpad swipe up: overview, then the app grid
++./src/cocon-dash --swipe-down  # touchpad swipe down: back to the overview, then close
+ ```
+ 
++## Overview
++
++Super (and a three-finger swipe up, through `cocon-gestures`) opens the
++**overview**, like GNOME's Activities: the windows of the current desktop as
++thumbnails, topmost first, and a strip of desktop buttons. Click a thumbnail
++to switch to the window, its x button closes it; a desktop button switches
++desktop. Typing searches the applications (the app grid page). A second swipe
++up opens the app grid, swipes down go back to the overview, then close.
++`--toggle`, `--show`, the dock's Show Applications and the panel's button
++open the app grid directly.
++
++The thumbnails are the windows' composite pixmaps (XComposite), taken when
++the overview opens; a minimized window shows its icon. Without a compositor
++the top-level windows are redirected while the overview is shown.
++
+ Keys inside the menu: **Super** or **Escape** = close, **Enter** = launch the
+ 1st result, just type to filter (AND logic over words, case-insensitive,
+ matches name + description + exec + keywords). **Right-click** a tile to
+@@ -101,7 +117,7 @@
+ 
+ 1. **Primary method** — `cocon-dash --daemon` (started by
+    `/etc/xdg/autostart/cocon-dash-daemon.desktop` at LXDE login) *observes*
+-   the key stream with XRecord (libXtst) and toggles the menu on a **single
++   the key stream with XRecord (libXtst) and toggles the overview on a **single
+    press** of `Super_L`/`Super_R` (press without any other key + release),
+    like GNOME. Nothing is grabbed: Openbox keeps every `W-*` binding, and a
+    Super pressed with Ctrl/Alt/Shift held is ignored (Ctrl+Super belongs to
+diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash.c
+--- a/dash/src/cocon-dash.c	2026-12-08 14:04:50.413859601 +0530
++++ b/dash/src/cocon-dash.c	2026-12-08 15:19:49.621718864 +0530
+@@ -7,6 +7,9 @@
+  *   press/release toggles the menu (like GNOME).
+  * - Fallback without the daemon: Openbox keybind Super_L -> `cocon-dash --toggle`
+  *   (cold start is ~60 ms, the instance then stays resident).
++ * - Two pages: the overview (windows of the current desktop, desktops;
++ *   Super, `--overview`, a touchpad swipe up) and the app grid
++ *   (`--toggle`, `--show`, the dock and the panel, a second swipe up).
+  *
+  * Build: see src/Makefile. Runtime deps: gtk+3, glib, X11 (already on SliTaz LXDE).
+  * Copyright (C) 2026 SliTaz GNU/Linux - BSD License
+@@ -24,6 +27,9 @@
+ #include <X11/keysym.h>
+ #include <X11/Xproto.h>
+ #include <X11/extensions/record.h>
++#include <X11/Xatom.h>
++#include <X11/extensions/Xcomposite.h>
++#include <cairo-xlib.h>
+ #include <pthread.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -333,6 +339,492 @@
+     g_object_unref(d);
+ }
+ 
++/* ---------- overview: windows of the current desktop, desktop strip ----------
++ * GNOME-like Activities overview (Super, three-finger swipe up). The
++ * thumbnails are the windows' composite pixmaps (XComposite), taken when
++ * the overview opens; a minimized window shows its icon. Without a
++ * compositor the top-level windows are redirected while the overview is
++ * shown, so their pixmaps exist. Clicking a thumbnail activates the
++ * window, its x button closes it; the strip switches desktops. Typing
++ * goes to the application search (the "apps" page). */
++
++static GtkWidget *g_stack = NULL, *g_windows = NULL, *g_desks = NULL;
++static GtkWidget *g_hint = NULL, *g_ov_empty = NULL;
++static gboolean g_redirected = FALSE;
++static guint g_ov_refresh = 0;
++
++/* thumbnail box, set by overview_layout() from the screen size and the
++ * number of windows, so a few windows fill the screen like GNOME's */
++static int g_thumb_w = 360, g_thumb_h = 230;
++#define DESK_W 168   /* desktop previews in the strip */
++
++static Display *xdpy(void) {
++    return GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
++}
++
++static Window xroot(void) {
++    return DefaultRootWindow(xdpy());
++}
++
++/* first item of a 32-bit property, or def */
++static long prop_long(Window w, const char *name, Atom type, long def) {
++    Atom actual;
++    int format;
++    unsigned long n, after;
++    unsigned char *data = NULL;
++    long v = def;
++    if (XGetWindowProperty(xdpy(), w, XInternAtom(xdpy(), name, False), 0, 1,
++            False, type, &actual, &format, &n, &after, &data) == Success && data) {
++        if (n >= 1 && format == 32) v = ((long *)data)[0];
++        XFree(data);
++    }
++    return v;
++}
++
++/* all items of a 32-bit property (XFree the result) */
++static long *prop_list(Window w, const char *name, Atom type, unsigned long *n) {
++    Atom actual;
++    int format;
++    unsigned long after;
++    unsigned char *data = NULL;
++    *n = 0;
++    if (XGetWindowProperty(xdpy(), w, XInternAtom(xdpy(), name, False), 0,
++            1L << 20, False, type, &actual, &format, n, &after, &data) != Success
++        || !data || format != 32) {
++        if (data) XFree(data);
++        *n = 0;
++        return NULL;
++    }
++    return (long *)data;
++}
++
++static gboolean prop_has_atom(Window w, const char *name, const char *atom) {
++    unsigned long n;
++    long *l = prop_list(w, name, XA_ATOM, &n);
++    Atom a = XInternAtom(xdpy(), atom, False);
++    gboolean found = FALSE;
++    for (unsigned long i = 0; i < n; i++)
++        if ((Atom)l[i] == a) found = TRUE;
++    if (l) XFree(l);
++    return found;
++}
++
++static char *window_title(Window w) {
++    Atom actual;
++    int format;
++    unsigned long n, after;
++    unsigned char *data = NULL;
++    char *t = NULL;
++    if (XGetWindowProperty(xdpy(), w, XInternAtom(xdpy(), "_NET_WM_NAME", False),
++            0, 1024, False, XInternAtom(xdpy(), "UTF8_STRING", False), &actual,
++            &format, &n, &after, &data) == Success && data && n) {
++        t = g_strndup((char *)data, n);
++    } else {
++        char *name = NULL;
++        if (XFetchName(xdpy(), w, &name) && name) {
++            t = g_strdup(name);
++            XFree(name);
++        }
++    }
++    if (data) XFree(data);
++    return t ? t : g_strdup("");
++}
++
++static void send_root_message(Window w, const char *type, long l0, long l1, long l2) {
++    XEvent e;
++    memset(&e, 0, sizeof e);
++    e.xclient.type = ClientMessage;
++    e.xclient.window = w;
++    e.xclient.message_type = XInternAtom(xdpy(), type, False);
++    e.xclient.format = 32;
++    e.xclient.data.l[0] = l0;
++    e.xclient.data.l[1] = l1;
++    e.xclient.data.l[2] = l2;
++    XSendEvent(xdpy(), xroot(), False,
++        SubstructureRedirectMask | SubstructureNotifyMask, &e);
++    XFlush(xdpy());
++}
++
++/* the window manager's frame: the ancestor that is a child of the root */
++static Window frame_of(Window w) {
++    for (;;) {
++        Window root, parent, *kids = NULL;
++        unsigned int n;
++        if (!XQueryTree(xdpy(), w, &root, &parent, &kids, &n)) return w;
++        if (kids) XFree(kids);
++        if (!parent || parent == root) return w;
++        w = parent;
++    }
++}
++
++static gboolean composited(void) {
++    return XGetSelectionOwner(xdpy(),
++        XInternAtom(xdpy(), "_NET_WM_CM_S0", False)) != None;
++}
++
++static GdkPixbuf *window_snapshot_size(Window client, int maxw, int maxh) {
++    Display *d = xdpy();
++    GdkDisplay *gd = gdk_display_get_default();
++    Window f = frame_of(client);
++    XWindowAttributes a;
++    GdkPixbuf *pb = NULL;
++    gdk_x11_display_error_trap_push(gd);
++    if (XGetWindowAttributes(d, f, &a) && a.map_state == IsViewable
++        && a.width > 0 && a.height > 0) {
++        Pixmap pm = XCompositeNameWindowPixmap(d, f);
++        XSync(d, False);
++        if (pm) {
++            double s = MIN((double)maxw / a.width, (double)maxh / a.height);
++            if (s > 1) s = 1;
++            int tw = MAX(1, (int)(a.width * s)), th = MAX(1, (int)(a.height * s));
++            cairo_surface_t *src = cairo_xlib_surface_create(d, pm, a.visual,
++                a.width, a.height);
++            cairo_surface_t *dst = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
++            cairo_t *cr = cairo_create(dst);
++            cairo_scale(cr, s, s);
++            cairo_set_source_surface(cr, src, 0, 0);
++            cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
++            cairo_paint(cr);
++            cairo_destroy(cr);
++            cairo_surface_destroy(src);
++            XFreePixmap(d, pm);
++            XSync(d, False);
++            pb = gdk_pixbuf_get_from_surface(dst, 0, 0, tw, th);
++            cairo_surface_destroy(dst);
++        }
++    }
++    if (gdk_x11_display_error_trap_pop(gd) && pb) {
++        g_object_unref(pb);
++        pb = NULL;
++    }
++    return pb;
++}
++
++static GdkPixbuf *window_snapshot(Window client) {
++    return window_snapshot_size(client, g_thumb_w, g_thumb_h);
++}
++
++static void free_pixels(guchar *px, gpointer u) {
++    (void)u;
++    g_free(px);
++}
++
++/* the window's own icon (_NET_WM_ICON), the size nearest to size */
++static GdkPixbuf *window_icon(Window w, int size) {
++    unsigned long n;
++    long *d = prop_list(w, "_NET_WM_ICON", XA_CARDINAL, &n);
++    GdkPixbuf *pb = NULL;
++    unsigned long best = 0, bw = 0, bh = 0, i = 0;
++    while (d && i + 2 < n) {
++        unsigned long w2 = d[i], h2 = d[i + 1];
++        if (!w2 || !h2 || i + 2 + w2 * h2 > n) break;
++        if (!bw || (bw < (unsigned long)size ? w2 > bw : (w2 >= (unsigned long)size && w2 < bw))) {
++            best = i; bw = w2; bh = h2;
++        }
++        i += 2 + w2 * h2;
++    }
++    if (bw) {
++        guchar *px = g_malloc(bw * bh * 4);
++        for (unsigned long k = 0; k < bw * bh; k++) {
++            unsigned long argb = d[best + 2 + k];
++            px[k * 4 + 0] = (argb >> 16) & 0xff;
++            px[k * 4 + 1] = (argb >> 8) & 0xff;
++            px[k * 4 + 2] = argb & 0xff;
++            px[k * 4 + 3] = (argb >> 24) & 0xff;
++        }
++        GdkPixbuf *raw = gdk_pixbuf_new_from_data(px, GDK_COLORSPACE_RGB, TRUE, 8,
++            bw, bh, bw * 4, free_pixels, NULL);
++        pb = gdk_pixbuf_scale_simple(raw, size, size, GDK_INTERP_BILINEAR);
++        g_object_unref(raw);
++    }
++    if (d) XFree(d);
++    return pb;
++}
++
++static void dash_hide(void);
++static void overview_refresh(void);
++/* the overview's background: the wallpaper at screen size, taken from the
++ * desktop window when the overview opens, dropped when the dash hides */
++static GdkPixbuf *g_ov_wall = NULL;
++
++static void on_thumb_clicked(GtkButton *b, gpointer u) {
++    (void)u;
++    Window w = (Window)GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(b), "xid"));
++    dash_hide();
++    /* source 2 = a pager: the window manager switches desktop if needed */
++    send_root_message(w, "_NET_ACTIVE_WINDOW", 2, CurrentTime, 0);
++}
++
++static gboolean refresh_later(gpointer u) {
++    (void)u;
++    g_ov_refresh = 0;
++    overview_refresh();
++    return G_SOURCE_REMOVE;
++}
++
++static void queue_refresh(guint ms) {
++    if (g_ov_refresh) g_source_remove(g_ov_refresh);
++    g_ov_refresh = g_timeout_add(ms, refresh_later, NULL);
++}
++
++static void on_thumb_close(GtkButton *b, gpointer u) {
++    (void)u;
++    Window w = (Window)GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(b), "xid"));
++    send_root_message(w, "_NET_CLOSE_WINDOW", CurrentTime, 2, 0);
++    queue_refresh(400);
++}
++
++static void on_desk_clicked(GtkButton *b, gpointer u) {
++    (void)b;
++    send_root_message(xroot(), "_NET_CURRENT_DESKTOP", GPOINTER_TO_INT(u), CurrentTime, 0);
++    queue_refresh(150);
++}
++
++static GtkWidget *make_thumb(Window w) {
++    char *title = window_title(w);
++    GdkPixbuf *pb = window_snapshot(w);
++    if (!pb) pb = window_icon(w, 96);
++
++    GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
++    GtkWidget *ov = gtk_overlay_new();
++    GtkWidget *btn = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
++    gtk_widget_set_focus_on_click(btn, FALSE);
++    gtk_style_context_add_class(gtk_widget_get_style_context(btn), "thumb");
++    gtk_widget_set_size_request(btn, g_thumb_w + 16, g_thumb_h + 16);
++    GtkWidget *img = pb ? gtk_image_new_from_pixbuf(pb)
++                        : gtk_image_new_from_icon_name("application-x-executable",
++                                                       GTK_ICON_SIZE_DIALOG);
++    gtk_container_add(GTK_CONTAINER(btn), img);
++    gtk_widget_set_tooltip_text(btn, title);
++    g_object_set_data(G_OBJECT(btn), "xid", GSIZE_TO_POINTER(w));
++    g_signal_connect(btn, "clicked", G_CALLBACK(on_thumb_clicked), NULL);
++    gtk_container_add(GTK_CONTAINER(ov), btn);
++
++    GtkWidget *close = gtk_button_new_from_icon_name("window-close-symbolic",
++                                                     GTK_ICON_SIZE_BUTTON);
++    gtk_widget_set_tooltip_text(close, _("Close"));
++    gtk_widget_set_focus_on_click(close, FALSE);
++    gtk_widget_set_halign(close, GTK_ALIGN_END);
++    gtk_widget_set_valign(close, GTK_ALIGN_START);
++    gtk_style_context_add_class(gtk_widget_get_style_context(close), "thumb-close");
++    g_object_set_data(G_OBJECT(close), "xid", GSIZE_TO_POINTER(w));
++    g_signal_connect(close, "clicked", G_CALLBACK(on_thumb_close), NULL);
++    gtk_overlay_add_overlay(GTK_OVERLAY(ov), close);
++    gtk_box_pack_start(GTK_BOX(card), ov, FALSE, FALSE, 0);
++
++    GtkWidget *label = gtk_label_new(title);
++    gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
++    gtk_label_set_max_width_chars(GTK_LABEL(label), 36);
++    gtk_style_context_add_class(gtk_widget_get_style_context(label), "thumb-title");
++    gtk_box_pack_start(GTK_BOX(card), label, FALSE, FALSE, 0);
++
++    if (pb) g_object_unref(pb);
++    g_free(title);
++    gtk_widget_show_all(card);
++    return card;
++}
++
++/* the monitor under the pointer (the dash opens there) */
++static void monitor_geom(GdkRectangle *g) {
++    GdkDisplay *dpy = gdk_display_get_default();
++    GdkSeat *seat = gdk_display_get_default_seat(dpy);
++    int x = 0, y = 0;
++    if (seat)
++        gdk_device_get_position(gdk_seat_get_pointer(seat), NULL, &x, &y);
++    GdkMonitor *mon = gdk_display_get_monitor_at_point(dpy, x, y);
++    if (mon) gdk_monitor_get_geometry(mon, g);
++    else { g->x = g->y = 0; g->width = 1280; g->height = 800; }
++}
++
++/* thumbnail size for n windows: the column count that gives the biggest
++ * thumbnails in the area under the search bar and the desktop strip */
++static void overview_layout(int n) {
++    GdkRectangle m;
++    monitor_geom(&m);
++    const int gap = 32, label = 28, pad = 16;
++    int aw = m.width - 2 * 64, ah = m.height - 260;
++    if (n < 1) n = 1;
++    int bw = 0, bh = 0;
++    for (int cols = 1; cols <= n; cols++) {
++        int rows = (n + cols - 1) / cols;
++        int cw = (aw - (cols - 1) * gap) / cols - pad;
++        int ch = (ah - (rows - 1) * gap) / rows - label - pad;
++        if (cw < 80 || ch < 60) continue;
++        /* the screen's shape, so windows keep about their proportions */
++        int w = MIN(cw, ch * m.width / m.height);
++        if (w > bw) { bw = w; bh = w * m.height / m.width; }
++    }
++    if (!bw) { bw = 240; bh = 150; }
++    /* one or two windows should not take the whole screen */
++    int maxw = m.width * 45 / 100;
++    if (bw > maxw) { bh = bh * maxw / bw; bw = maxw; }
++    g_thumb_w = bw;
++    g_thumb_h = bh;
++    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(g_windows),
++        MAX(1, (aw + gap) / (bw + pad + gap)));
++}
++
++static gboolean wants_thumb(Window w, Window self) {
++    if (w == self) return FALSE;
++    if (prop_has_atom(w, "_NET_WM_STATE", "_NET_WM_STATE_SKIP_TASKBAR")) return FALSE;
++    if (prop_has_atom(w, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DOCK")
++        || prop_has_atom(w, "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP"))
++        return FALSE;
++    return TRUE;
++}
++
++static void rounded(cairo_t *cr, double x, double y, double w, double h, double r) {
++    cairo_new_sub_path(cr);
++    cairo_arc(cr, x + w - r, y + r, r, -G_PI / 2, 0);
++    cairo_arc(cr, x + w - r, y + h - r, r, 0, G_PI / 2);
++    cairo_arc(cr, x + r, y + h - r, r, G_PI / 2, G_PI);
++    cairo_arc(cr, x + r, y + r, r, G_PI, 3 * G_PI / 2);
++    cairo_close_path(cr);
++}
++
++/* A small picture of one desktop: the wallpaper (the desktop window's
++ * picture) and its windows, bottom to top, at their places. Windows of
++ * the current desktop show their picture, the others a light card with
++ * their icon (they are not mapped, so they have no picture). */
++static GdkPixbuf *desk_preview(long desk, long cur, long *list, unsigned long n,
++                               Window self, GdkPixbuf *wall) {
++    GdkRectangle m;
++    monitor_geom(&m);
++    int dw = DESK_W, dh = DESK_W * m.height / m.width;
++    double s = (double)dw / m.width;
++    cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
++    cairo_t *cr = cairo_create(surf);
++    rounded(cr, 0, 0, dw, dh, 6);
++    cairo_clip(cr);
++    if (wall) {
++        cairo_save(cr);
++        cairo_scale(cr, (double)dw / gdk_pixbuf_get_width(wall),
++                        (double)dh / gdk_pixbuf_get_height(wall));
++        gdk_cairo_set_source_pixbuf(cr, wall, 0, 0);
++        cairo_paint(cr);
++        cairo_restore(cr);
++    } else {
++        cairo_set_source_rgb(cr, 0.16, 0.22, 0.16);
++        cairo_paint(cr);
++    }
++    for (unsigned long i = 0; i < n; i++) {
++        Window w = (Window)list[i];
++        if (!wants_thumb(w, self)) continue;
++        long d = prop_long(w, "_NET_WM_DESKTOP", XA_CARDINAL, cur);
++        if (d != desk && d != 0xFFFFFFFFL && d != -1) continue;
++        if (prop_has_atom(w, "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN")) continue;
++        XWindowAttributes a;
++        Window f = frame_of(w);
++        if (!XGetWindowAttributes(xdpy(), f, &a)) continue;
++        double x = (a.x - m.x) * s, y = (a.y - m.y) * s;
++        double ww = MAX(4, a.width * s), hh = MAX(4, a.height * s);
++        GdkPixbuf *pb = desk == cur ? window_snapshot_size(w, (int)ww + 1, (int)hh + 1) : NULL;
++        cairo_save(cr);
++        rounded(cr, x, y, ww, hh, 2);
++        cairo_clip(cr);
++        if (pb) {
++            cairo_translate(cr, x, y);
++            cairo_scale(cr, ww / gdk_pixbuf_get_width(pb), hh / gdk_pixbuf_get_height(pb));
++            gdk_cairo_set_source_pixbuf(cr, pb, 0, 0);
++            cairo_paint(cr);
++            g_object_unref(pb);
++        } else {
++            cairo_set_source_rgba(cr, 1, 1, 1, 0.78);
++            cairo_paint(cr);
++            GdkPixbuf *ic = window_icon(w, 16);
++            if (ic && ww > 20 && hh > 20) {
++                gdk_cairo_set_source_pixbuf(cr, ic, x + ww / 2 - 8, y + hh / 2 - 8);
++                cairo_paint(cr);
++            }
++            if (ic) g_object_unref(ic);
++        }
++        cairo_restore(cr);
++    }
++    cairo_destroy(cr);
++    GdkPixbuf *pb = gdk_pixbuf_get_from_surface(surf, 0, 0, dw, dh);
++    cairo_surface_destroy(surf);
++    return pb;
++}
++
++/* the desktop strip: a preview per desktop, the current one ringed */
++static void overview_desks(long cur, long count, long *list, unsigned long n, Window self) {
++    GList *kids = gtk_container_get_children(GTK_CONTAINER(g_desks));
++    for (GList *l = kids; l; l = l->next) gtk_widget_destroy(l->data);
++    g_list_free(kids);
++    /* the wallpaper: the picture of the desktop window (cocon-files) */
++    GdkRectangle m;
++    monitor_geom(&m);
++    for (unsigned long i = 0; i < n && !g_ov_wall; i++)
++        if (prop_has_atom((Window)list[i], "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP"))
++            g_ov_wall = window_snapshot_size((Window)list[i], m.width, m.height);
++    GdkPixbuf *wall = g_ov_wall;
++    for (long i = 0; i < count; i++) {
++        GdkPixbuf *pb = desk_preview(i, cur, list, n, self, wall);
++        GtkWidget *b = gtk_button_new();
++        gtk_container_add(GTK_CONTAINER(b), gtk_image_new_from_pixbuf(pb));
++        g_object_unref(pb);
++        char *t = g_strdup_printf(_("Desktop %ld"), i + 1);
++        gtk_widget_set_tooltip_text(b, t);
++        g_free(t);
++        gtk_widget_set_focus_on_click(b, FALSE);
++        GtkStyleContext *sc = gtk_widget_get_style_context(b);
++        gtk_style_context_add_class(sc, "desk");
++        if (i == cur) gtk_style_context_add_class(sc, "desk-current");
++        g_signal_connect(b, "clicked", G_CALLBACK(on_desk_clicked), GINT_TO_POINTER((int)i));
++        gtk_box_pack_start(GTK_BOX(g_desks), b, FALSE, FALSE, 0);
++    }
++    gtk_widget_show_all(g_desks);
++    if (g_win) gtk_widget_queue_draw(g_win);
++}
++
++static void overview_refresh(void) {
++    if (!g_windows) return;
++    Window root = xroot();
++    long cur = prop_long(root, "_NET_CURRENT_DESKTOP", XA_CARDINAL, 0);
++    long count = prop_long(root, "_NET_NUMBER_OF_DESKTOPS", XA_CARDINAL, 1);
++
++    GList *kids = gtk_container_get_children(GTK_CONTAINER(g_windows));
++    for (GList *l = kids; l; l = l->next) gtk_widget_destroy(l->data);
++    g_list_free(kids);
++
++    Window self = g_win && gtk_widget_get_realized(g_win)
++        ? GDK_WINDOW_XID(gtk_widget_get_window(g_win)) : None;
++    unsigned long n;
++    long *list = prop_list(root, "_NET_CLIENT_LIST_STACKING", XA_WINDOW, &n);
++    gdk_x11_display_error_trap_push(gdk_display_get_default());
++    /* windows of this desktop, topmost first (the list is bottom to top) */
++    GArray *mine = g_array_new(FALSE, FALSE, sizeof(Window));
++    for (unsigned long i = n; i-- > 0;) {
++        Window w = (Window)list[i];
++        if (!wants_thumb(w, self)) continue;
++        long desk = prop_long(w, "_NET_WM_DESKTOP", XA_CARDINAL, cur);
++        if (desk != cur && desk != 0xFFFFFFFFL && desk != -1) continue;
++        g_array_append_val(mine, w);
++    }
++    overview_layout(mine->len);
++    for (guint i = 0; i < mine->len; i++)
++        gtk_container_add(GTK_CONTAINER(g_windows), make_thumb(g_array_index(mine, Window, i)));
++    overview_desks(cur, count, list, n, self);
++    gdk_x11_display_error_trap_pop_ignored(gdk_display_get_default());
++    gtk_widget_set_visible(g_ov_empty, mine->len == 0);
++    g_array_free(mine, TRUE);
++    if (list) XFree(list);
++}
++
++/* without a compositor the windows have no pixmap: redirect them while
++ * the overview is shown (the X server keeps painting the screen) */
++static void overview_redirect(gboolean on) {
++    if (on && !g_redirected && !composited()) {
++        XCompositeRedirectSubwindows(xdpy(), xroot(), CompositeRedirectAutomatic);
++        g_redirected = TRUE;
++    } else if (!on && g_redirected) {
++        XCompositeUnredirectSubwindows(xdpy(), xroot(), CompositeRedirectAutomatic);
++        g_redirected = FALSE;
++    }
++    XFlush(xdpy());
++}
++
+ /* ---------- show / hide / toggle ---------- */
+ 
+ static gboolean show_sync(gpointer u); /* defined with the grid, below */
+@@ -341,6 +833,37 @@
+ static void dash_hide(void) {
+     if (g_win && gtk_widget_is_visible(g_win))
+         gtk_widget_hide(g_win);
++    if (g_ov_refresh) { g_source_remove(g_ov_refresh); g_ov_refresh = 0; }
++    overview_redirect(FALSE);
++    g_clear_object(&g_ov_wall);
++}
++
++static gboolean dash_visible(void) {
++    return g_win && gtk_widget_is_visible(g_win);
++}
++
++static gboolean page_is(const char *name) {
++    const char *v = g_stack ? gtk_stack_get_visible_child_name(GTK_STACK(g_stack)) : NULL;
++    return v && !strcmp(v, name);
++}
++
++static void set_page(const char *name) {
++    if (!g_stack) return;
++    /* the overview is drawn on the dimmed wallpaper (on_win_draw) */
++    GtkStyleContext *wc = gtk_widget_get_style_context(g_win);
++    if (!strcmp(name, "overview")) gtk_style_context_add_class(wc, "ov");
++    else gtk_style_context_remove_class(wc, "ov");
++    if (page_is(name)) return;
++    gtk_stack_set_visible_child_name(GTK_STACK(g_stack), name);
++    if (!strcmp(name, "overview")) {
++        gtk_label_set_text(GTK_LABEL(g_hint),
++            _("Super: open/close   •   Type to search   •   Esc: close"));
++    } else {
++        gtk_label_set_text(GTK_LABEL(g_hint),
++            _("Super: open/close   •   Esc: close   •   Enter: launch 1st result"));
++        /* the grid's columns follow the page's real width */
++        g_idle_add(show_sync, NULL);
++    }
+ }
+ 
+ /* The window takes the size of the monitor under the pointer before it
+@@ -348,21 +871,13 @@
+  * the grid out at the last or default size (800x600: fewer columns),
+  * paints it, and the tiles jump once Openbox has made it fullscreen. */
+ static void size_to_monitor(void) {
+-    GdkDisplay *dpy = gtk_widget_get_display(g_win);
+-    GdkSeat *seat = gdk_display_get_default_seat(dpy);
+-    int x = 0, y = 0;
+-    if (seat)
+-        gdk_device_get_position(gdk_seat_get_pointer(seat), NULL, &x, &y);
+-    GdkMonitor *mon = gdk_display_get_monitor_at_point(dpy, x, y);
+-    if (!mon)
+-        return;
+     GdkRectangle g;
+-    gdk_monitor_get_geometry(mon, &g);
++    monitor_geom(&g);
+     gtk_window_move(GTK_WINDOW(g_win), g.x, g.y);
+     gtk_window_resize(GTK_WINDOW(g_win), g.width, g.height);
+ }
+ 
+-static void dash_show(void) {
++static void dash_present(void) {
+     /* GNOME-style search reset on every open */
+     if (g_apps_dirty) { reload_apps(); refilter(); }
+     if (g_search) gtk_entry_set_text(GTK_ENTRY(g_search), "");
+@@ -382,15 +897,47 @@
+     if (g_search) gtk_widget_grab_focus(g_search);
+ }
+ 
++/* the app grid */
++static void dash_show(void) {
++    set_page("apps");
++    dash_present();
++}
++
++static void dash_overview(void) {
++    overview_redirect(TRUE);
++    set_page("overview");
++    /* freshly redirected windows need a moment to be painted */
++    if (g_redirected) queue_refresh(150);
++    else overview_refresh();
++    dash_present();
++}
++
+ static void dash_toggle(void) {
+-    if (g_win && gtk_widget_is_visible(g_win)) dash_hide();
++    if (dash_visible()) dash_hide();
+     else dash_show();
+ }
+ 
+-/* thread-safe callback from the X11 thread */
++static void dash_toggle_overview(void) {
++    if (dash_visible()) dash_hide();
++    else dash_overview();
++}
++
++/* touchpad swipes (cocon-gestures): up = overview, then the app grid;
++ * down = back to the overview, then closed */
++static void dash_swipe(gboolean up) {
++    if (up) {
++        if (!dash_visible()) dash_overview();
++        else if (page_is("overview")) dash_show();
++    } else if (dash_visible()) {
++        if (page_is("apps")) dash_overview();
++        else dash_hide();
++    }
++}
++
++/* thread-safe callback from the X11 thread: Super = the overview */
+ static gboolean toggle_in_main(gpointer u) {
+     (void)u;
+-    dash_toggle();
++    dash_toggle_overview();
+     return G_SOURCE_REMOVE;
+ }
+ 
+@@ -671,7 +1218,10 @@
+ }
+ 
+ static void on_search_changed(GtkSearchEntry *e, gpointer u) {
+-    (void)e; (void)u;
++    (void)u;
++    /* typing in the overview searches the applications */
++    if (page_is("overview") && *gtk_entry_get_text(GTK_ENTRY(e)))
++        set_page("apps");
+     refilter();
+ }
+ 
+@@ -753,7 +1303,7 @@
+      * (its XRecord observer already handles the release; with no grab the
+      * focused window sees the same press and would toggle twice) */
+     if (!g_daemon && (e->keyval == GDK_KEY_Super_L || e->keyval == GDK_KEY_Super_R)) {
+-        dash_toggle();
++        dash_toggle_overview();
+         return TRUE;
+     }
+     return FALSE;
+@@ -963,15 +1513,17 @@
+     int br = bg.red * 255, bgr = bg.green * 255, bb = bg.blue * 255;
+     int r = fg.red * 255, g = fg.green * 255, b = fg.blue * 255;
+     char *css = g_strdup_printf(
+-        "#cocon-dash { background: rgba(%d,%d,%d,0.96); }"
++        "#cocon-dash:not(.ov) { background: rgba(%d,%d,%d,0.96); }"
+         "#cocon-dash button.tile, #cocon-dash button.tile label,"
+         " #cocon-dash button.pkg-search label, #cocon-dash .cat:checked"
+         " { color: rgb(%d,%d,%d); }"
+         "#cocon-dash .cat, #cocon-dash button.top { color: rgba(%d,%d,%d,0.8); }"
+         "#cocon-dash button.tile:hover, #cocon-dash button.top:hover,"
+-        " #cocon-dash button.pkg-search:hover { background: rgba(%d,%d,%d,0.12); }"
++        " #cocon-dash button.pkg-search:hover, #cocon-dash button.thumb:hover"
++        " { background: rgba(%d,%d,%d,0.12); }"
++        "#cocon-dash:not(.ov) .thumb-title, #cocon-dash button.desk { color: rgb(%d,%d,%d); }"
+         "#cocon-dash .cat:checked { background: rgba(%d,%d,%d,0.16); }",
+-        br, bgr, bb, r, g, b, r, g, b, r, g, b, r, g, b);
++        br, bgr, bb, r, g, b, r, g, b, r, g, b, r, g, b, r, g, b);
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+     g_free(css);
+     return G_SOURCE_REMOVE;
+@@ -983,6 +1535,29 @@
+     g_idle_add(dash_theme_css, NULL);
+ }
+ 
++/* The overview's background, under the widgets: the wallpaper, dimmed,
++ * so the windows' pictures stand out and the real windows stay hidden.
++ * Without a wallpaper picture it is a plain dark color. */
++static gboolean on_win_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
++    (void)u;
++    if (!gtk_style_context_has_class(gtk_widget_get_style_context(w), "ov"))
++        return FALSE;
++    int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
++    if (g_ov_wall) {
++        cairo_save(cr);
++        cairo_scale(cr, (double)ww / gdk_pixbuf_get_width(g_ov_wall),
++                        (double)wh / gdk_pixbuf_get_height(g_ov_wall));
++        gdk_cairo_set_source_pixbuf(cr, g_ov_wall, 0, 0);
++        cairo_paint(cr);
++        cairo_restore(cr);
++        cairo_set_source_rgba(cr, 0.04, 0.05, 0.04, 0.62);
++    } else {
++        cairo_set_source_rgb(cr, 0.05, 0.055, 0.05);
++    }
++    cairo_paint(cr);
++    return FALSE;
++}
++
+ static void build_ui(void) {
+     g_win = gtk_application_window_new(g_app);
+     gtk_window_set_title(GTK_WINDOW(g_win), "Cocon Dash");
+@@ -998,6 +1573,7 @@
+     gtk_window_set_type_hint(GTK_WINDOW(g_win), GDK_WINDOW_TYPE_HINT_NORMAL);
+     gtk_window_set_default_size(GTK_WINDOW(g_win), 800, 600);
+     gtk_window_fullscreen(GTK_WINDOW(g_win));
++    g_signal_connect(g_win, "draw", G_CALLBACK(on_win_draw), NULL);
+ 
+     /* GNOME-overview style, lightweight (embedded CSS); the colors are in
+      * dash_theme_css() */
+@@ -1015,7 +1591,28 @@
+         "#cocon-dash button.pkg-search { border-radius: 8px; padding: 8px 16px; }"
+         "#cocon-dash button.pkg-search label { font-size: 14px; }"
+         "#cocon-dash .hint { color: #888; font-size: 11px; }"
+-        "#cocon-dash .count { color: #888; font-size: 11px; }", -1, NULL);
++        "#cocon-dash .count { color: #888; font-size: 11px; }"
++        "#cocon-dash button.thumb { border-radius: 12px; padding: 8px; }"
++        "#cocon-dash button.thumb-close { border-radius: 16px; padding: 4px; min-width: 0; min-height: 0; margin: 2px; }"
++        "#cocon-dash .thumb-title { font-size: 12px; }"
++        "#cocon-dash button.desk { border-radius: 10px; padding: 3px; border: 3px solid transparent;"
++        " background: none; box-shadow: none; }"
++        "#cocon-dash button.desk:hover { border-color: rgba(255,255,255,0.35); }"
++        "#cocon-dash button.desk-current, #cocon-dash button.desk-current:hover"
++        " { border-color: @selected_bg_color; }"
++        /* the overview: on the dimmed wallpaper (on_win_draw), light text */
++        "#cocon-dash.ov { background: transparent; }"
++        "#cocon-dash.ov label.thumb-title { color: #ffffff; font-size: 13px; }"
++        "#cocon-dash.ov .ov-empty, #cocon-dash.ov .hint, #cocon-dash.ov .count { color: rgba(255,255,255,0.7); }"
++        "#cocon-dash.ov button.thumb:hover { background: rgba(255,255,255,0.14); }"
++        "#cocon-dash.ov button.thumb-close { background: #3c3b37; color: #ffffff; }"
++        "#cocon-dash.ov button.thumb-close image { color: #ffffff; -gtk-icon-style: symbolic; }"
++        "#cocon-dash.ov entry, #cocon-dash.ov entry:backdrop { background: rgba(255,255,255,0.12);"
++        " color: #ffffff; border-color: rgba(255,255,255,0.22); box-shadow: none; }"
++        "#cocon-dash.ov entry:focus { border-color: @selected_bg_color; }"
++        "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
++        "#cocon-dash.ov button.top { color: #ffffff; }"
++        "#cocon-dash .ov-empty { color: #888; font-size: 16px; }", -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     gtk_widget_set_name(g_win, "cocon-dash");
+@@ -1061,8 +1658,39 @@
+     g_signal_connect(g_search, "activate", G_CALLBACK(on_search_activate), NULL);
+     g_signal_connect(g_search, "key-press-event", G_CALLBACK(on_search_key), NULL);
+ 
++    /* two pages under the search bar: the overview and the app grid */
++    g_stack = gtk_stack_new();
++    gtk_stack_set_transition_type(GTK_STACK(g_stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
++    gtk_stack_set_transition_duration(GTK_STACK(g_stack), 150);
++    gtk_box_pack_start(GTK_BOX(vbox), g_stack, TRUE, TRUE, 0);
++
++    GtkWidget *ovbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
++    g_desks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
++    gtk_widget_set_halign(g_desks, GTK_ALIGN_CENTER);
++    gtk_box_pack_start(GTK_BOX(ovbox), g_desks, FALSE, FALSE, 0);
++    GtkWidget *ovscroll = gtk_scrolled_window_new(NULL, NULL);
++    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(ovscroll),
++        GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
++    gtk_box_pack_start(GTK_BOX(ovbox), ovscroll, TRUE, TRUE, 0);
++    GtkWidget *ovinner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++    gtk_container_add(GTK_CONTAINER(ovscroll), ovinner);
++    g_windows = gtk_flow_box_new();
++    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(g_windows), GTK_SELECTION_NONE);
++    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(g_windows), TRUE);
++    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(g_windows), 4);
++    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(g_windows), 24);
++    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(g_windows), 24);
++    gtk_widget_set_halign(g_windows, GTK_ALIGN_CENTER);
++    gtk_widget_set_valign(g_windows, GTK_ALIGN_START);
++    gtk_box_pack_start(GTK_BOX(ovinner), g_windows, FALSE, FALSE, 24);
++    g_ov_empty = gtk_label_new(_("No open windows on this desktop"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(g_ov_empty), "ov-empty");
++    gtk_widget_set_no_show_all(g_ov_empty, TRUE);
++    gtk_box_pack_start(GTK_BOX(ovinner), g_ov_empty, FALSE, FALSE, 48);
++    gtk_stack_add_named(GTK_STACK(g_stack), ovbox, "overview");
++
+     GtkWidget *hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
+-    gtk_box_pack_start(GTK_BOX(vbox), hbox, TRUE, TRUE, 0);
++    gtk_stack_add_named(GTK_STACK(g_stack), hbox, "apps");
+ 
+     /* category sidebar */
+     g_sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+@@ -1135,10 +1763,10 @@
+     g_count = gtk_label_new("");
+     gtk_style_context_add_class(gtk_widget_get_style_context(g_count), "count");
+     gtk_box_pack_start(GTK_BOX(bottom), g_count, FALSE, FALSE, 0);
+-    GtkWidget *hint = gtk_label_new(
++    g_hint = gtk_label_new(
+         _("Super: open/close   •   Esc: close   •   Enter: launch 1st result"));
+-    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "hint");
+-    gtk_box_pack_end(GTK_BOX(bottom), hint, FALSE, FALSE, 0);
++    gtk_style_context_add_class(gtk_widget_get_style_context(g_hint), "hint");
++    gtk_box_pack_end(GTK_BOX(bottom), g_hint, FALSE, FALSE, 0);
+ 
+     /* Esc/Super close; no hide-on-focus-out (deliberate: with the
+      * Super hotkey + fullscreen it would flicker). */
+@@ -1287,7 +1915,7 @@
+     (void)u;
+     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
+-    gboolean do_swipe_up = FALSE, do_swipe_down = FALSE;
++    gboolean do_swipe_up = FALSE, do_swipe_down = FALSE, do_overview = FALSE;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+@@ -1296,12 +1924,15 @@
+         else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
+         /* touchpad swipes from cocon-gestures */
+         else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
++        else if (!strcmp(argv[i], "--overview")) do_overview = TRUE;
+         else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
+     }
+     g_strfreev(argv);
+     if (do_quit) { g_application_quit(app); return 0; }
+-    if (do_hide || do_swipe_down) dash_hide();
+-    else if (do_show || do_swipe_up) dash_show();
++    if (do_hide) dash_hide();
++    else if (do_swipe_up || do_swipe_down) dash_swipe(do_swipe_up);
++    else if (do_overview) dash_overview();
++    else if (do_show) dash_show();
+     else if (do_toggle) dash_toggle();
+     else g_application_activate(app);
+     return 0;
+diff -ruN base/dash/src/Makefile cocon-0~hg20261205.r232/dash/src/Makefile
+--- a/dash/src/Makefile	2026-12-05 16:33:27.000000000 +0530
++++ b/dash/src/Makefile	2026-12-08 14:04:54.705859467 +0530
+@@ -7,8 +7,8 @@
+ 
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+-CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst)
+-LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst) -lpthread
++CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib)
++LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib) -lpthread
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin

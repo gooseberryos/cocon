@@ -1,3 +1,10 @@
+cocon (0~hg20261205.r232-14) unstable; urgency=medium
+
+  * Patch 0021: cocon-dash overview of windows and desktops (Super, three
+    fingers up), the app grid one swipe further.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 14:45:00 +0530
+
 cocon (0~hg20261205.r232-13) unstable; urgency=medium
 
   * Add patch 0020: plain names (Files, Text Editor, Image Viewer,
