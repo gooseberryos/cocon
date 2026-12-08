@@ -1,0 +1,210 @@
+Description: Plain application names and a tidier app grid
+ GNOME-like names for the main applications: Files, Text Editor, Image
+ Viewer and Settings (with their translations) instead of "Cocon ...".
+ .
+ New desktop entry key X-Cocon-AppGrid=false: cocon-dash leaves the entry
+ out of the app grid while the dock and the dash's own buttons still
+ find it. Trash (in the dock) and Log Out (the power button of the
+ dash) use it.
+ .
+ The category sidebar of the app grid shows only categories that hold
+ at least one application; when the open one empties, All is selected.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: not-needed
+Last-Update: 2026-12-08
+---
+
+--- a/dash/src/cocon-dash.c	2026-12-08 08:21:14.906504465 +0530
++++ b/dash/src/cocon-dash.c	2026-12-08 10:17:43.226285867 +0530
+@@ -136,6 +136,12 @@
+         GDesktopAppInfo *dinfo = G_DESKTOP_APP_INFO(info);
+         if (g_desktop_app_info_get_nodisplay(dinfo)) { g_object_unref(info); continue; }
+         if (!g_app_info_should_show(info)) { g_object_unref(info); continue; }
++        /* Debian: entries with X-Cocon-AppGrid=false (Trash, Log Out) are
++         * reached from the dock and the power button, not from a tile */
++        if (g_desktop_app_info_has_key(dinfo, "X-Cocon-AppGrid") &&
++            !g_desktop_app_info_get_boolean(dinfo, "X-Cocon-AppGrid")) {
++            g_object_unref(info); continue;
++        }
+         const char *id = g_app_info_get_id(info);
+         if (!id) { g_object_unref(info); continue; }
+ 
+@@ -523,14 +529,41 @@
+ 
+ /* ---------- filtering ---------- */
+ 
+-static gboolean app_match_cat(CoconApp *a) {
+-    if (!g_cat) return TRUE;
+-    if (!strcmp(g_cat, FAV_KEY)) {
++static gboolean app_in_cat(CoconApp *a, const char *cat) {
++    if (!cat) return TRUE;
++    if (!strcmp(cat, FAV_KEY)) {
+         const char *id = g_app_info_get_id(a->info);
+         return fav_has(id);
+     }
+-    if (!a->cats) return (strcmp(g_cat, "Utility") == 0); /* no category -> accessories */
+-    return strstr(a->cats, g_cat) != NULL;
++    if (!a->cats) return (strcmp(cat, "Utility") == 0); /* no category -> accessories */
++    return strstr(a->cats, cat) != NULL;
++}
++
++static gboolean app_match_cat(CoconApp *a) {
++    return app_in_cat(a, g_cat);
++}
++
++/* Debian: the sidebar shows only categories with at least one app (as
++ * GNOME shows no empty folder). When the open category empties (apps
++ * removed, last favorite dropped), All is selected. */
++static GtkWidget *g_cat_btn[G_N_ELEMENTS(CATS)];
++static gboolean g_cat_syncing = FALSE;
++
++static void cats_sync(void) {
++    if (!g_cat_btn[0]) return;
++    for (int i = 1; CATS[i][1]; i++) {
++        gboolean any = FALSE;
++        for (guint j = 0; j < g_apps->len && !any; j++)
++            any = app_in_cat(g_apps->pdata[j], CATS[i][0]);
++        gtk_widget_set_visible(g_cat_btn[i], any);
++        if (!any && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(g_cat_btn[i]))) {
++            g_free(g_cat);
++            g_cat = NULL;
++            g_cat_syncing = TRUE;
++            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_cat_btn[0]), TRUE);
++            g_cat_syncing = FALSE;
++        }
++    }
+ }
+ 
+ /* Model test: does the app pass the current filters (category + words)?
+@@ -608,6 +641,7 @@
+     g_strfreev(g_words);
+     g_words = g_strsplit_set(fq, " \t", -1);
+     g_free(fq);
++    cats_sync();
+     sync_cols(); /* real width if mapped, else keep g_cols */
+ 
+     int visible = 0;
+@@ -704,6 +738,7 @@
+ 
+ static void on_cat_clicked(GtkToggleButton *b, gpointer u) {
+     if (!gtk_toggle_button_get_active(b)) return; /* radio group */
++    if (g_cat_syncing) return; /* cats_sync() set g_cat already */
+     g_free(g_cat);
+     g_cat = g_strdup((const char *)u); /* NULL = All */
+     refilter();
+@@ -1045,6 +1080,8 @@
+         gtk_style_context_add_class(gtk_widget_get_style_context(r), "cat");
+         gtk_box_pack_start(GTK_BOX(g_sidebar), r, FALSE, FALSE, 0);
+         g_signal_connect(r, "toggled", G_CALLBACK(on_cat_clicked), (gpointer)CATS[i][0]);
++        g_cat_btn[i] = r;
++        if (i > 0) gtk_widget_set_no_show_all(r, TRUE); /* cats_sync() shows it */
+         if (i == 0) gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(r), TRUE);
+     }
+ 
+
+--- a/edit/data/cocon-edit.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/edit/data/cocon-edit.desktop	2026-12-08 10:17:27.974286344 +0530
+@@ -1,17 +1,17 @@
+ [Desktop Entry]
+ Type=Application
+-Name=Cocon Text Editor
+-Name[zh_CN]=Cocon 文本编辑器
+-Name[fr]=Éditeur de texte Cocon
+-Name[de]=Cocon Texteditor
+-Name[ko]=Cocon 텍스트 편집기
+-Name[tr]=Cocon Metin Düzenleyici
++Name=Text Editor
++Name[zh_CN]=文本编辑器
++Name[fr]=Éditeur de texte
++Name[de]=Texteditor
++Name[ko]=텍스트 편집기
++Name[tr]=Metin Düzenleyici
+ GenericName=Text Editor
+ GenericName[zh_CN]=文本编辑器
+ GenericName[fr]=Éditeur de texte
+ GenericName[de]=Texteditor
+ GenericName[ko]=텍스트 편집기
+-GenericName[tr]=COcon Metin Düzenleyici
++GenericName[tr]=Metin Düzenleyici
+ Comment=Edit text and code, read Markdown, follow files changed by agents
+ Comment[zh_CN]=编辑文本和代码、阅读 Markdown，并跟踪代理修改的文件
+ Comment[fr]=Éditer du texte et du code, lire du Markdown, suivre les fichiers modifiés par des agents
+
+--- a/files/data/cocon-files.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/files/data/cocon-files.desktop	2026-12-08 10:17:27.974286344 +0530
+@@ -1,9 +1,11 @@
+ [Desktop Entry]
+ Type=Application
+-Name=Cocon Files
+-Name[zh_CN]=Cocon 文件管理器
+-Name[ko]=Cocon 파일
+-Name[tr]=Cocon Dosyalar
++Name=Files
++Name[zh_CN]=文件
++Name[fr]=Fichiers
++Name[de]=Dateien
++Name[ko]=파일
++Name[tr]=Dosyalar
+ Comment=Browse and manage your files, simple and fast
+ Comment[zh_CN]=简单快速地浏览和管理文件
+ Comment[fr]=Parcourir et gérer vos fichiers, simple et rapide
+
+--- a/files/data/cocon-trash.desktop	2026-12-08 08:21:14.886504466 +0530
++++ b/files/data/cocon-trash.desktop	2026-12-08 10:17:27.978286344 +0530
+@@ -11,3 +11,6 @@
+ Categories=Utility;
+ OnlyShowIn=Cocon;
+ StartupNotify=true
++# Debian: not a tile of the app grid (the dock has the trash, the
++# grid its own power button); still found by the dock and the dash.
++X-Cocon-AppGrid=false
+
+--- a/image/data/cocon-image.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/image/data/cocon-image.desktop	2026-12-08 10:17:27.978286344 +0530
+@@ -1,8 +1,11 @@
+ [Desktop Entry]
+ Type=Application
+-Name=Cocon Image
++Name=Image Viewer
++Name[zh_CN]=图像查看器
++Name[fr]=Visionneur d’images
++Name[de]=Bildbetrachter
+ Name[ko]=그림 보기
+-Name[tr]=Cocon Resim
++Name[tr]=Resim Görüntüleyici
+ Comment=View images, rotate, crop and annotate them, fullscreen and slideshow
+ Comment[fr]=Voir des images, les tourner, les rogner et les annoter, plein écran et diaporama
+ Comment[de]=Bilder ansehen, drehen, zuschneiden und beschriften, Vollbild und Diashow
+
+--- a/logout/data/cocon-logout.desktop	2026-12-08 08:21:14.878504466 +0530
++++ b/logout/data/cocon-logout.desktop	2026-12-08 10:17:27.978286344 +0530
+@@ -16,3 +16,6 @@
+ Icon=cocon-logout
+ Categories=System;
+ NotShowIn=GNOME;KDE;XFCE;
++# Debian: not a tile of the app grid (the dock has the trash, the
++# grid its own power button); still found by the dock and the dash.
++X-Cocon-AppGrid=false
+
+--- a/prefs/data/cocon-prefs.desktop	2026-12-05 16:33:27.000000000 +0530
++++ b/prefs/data/cocon-prefs.desktop	2026-12-08 10:17:27.978286344 +0530
+@@ -1,13 +1,13 @@
+ [Desktop Entry]
+ Type=Application
+-Name=Cocon Desktop Preferences
+-Name[zh_CN]=Cocon 桌面首选项
+-Name[fr]=Préférences du bureau Cocon
+-Name[de]=Einstellungen der Cocon-Arbeitsumgebung
+-Name[ko]=Cocon 데스크톱 설정
++Name=Settings
++Name[zh_CN]=设置
++Name[fr]=Paramètres
++Name[de]=Einstellungen
++Name[ko]=설정
++Name[tr]=Ayarlar
+ Comment=Appearance, panel, dock, default applications, mouse and keyboard, windows, startup, login
+ Comment[zh_CN]=外观、面板、Dock、默认应用、鼠标和键盘、窗口、启动项及登录设置
+-Name[tr]=Cocon Masaüstü Tercihleri
+ Comment[fr]=Apparence, panel, dock, applications par défaut, souris et clavier, fenêtres, démarrage, connexion
+ Comment[de]=Darstellung, Leiste, Dock, Standardanwendungen, Maus und Tastatur, Fenster, Autostart, Anmeldung
+ Comment[ko]=모양, 패널, 독, 기본 프로그램, 마우스와 키보드, 창, 시작 프로그램, 로그인

@@ -1,3 +1,12 @@
+cocon (0~hg20261205.r232-13) unstable; urgency=medium
+
+  * Add patch 0020: plain names (Files, Text Editor, Image Viewer,
+    Settings); Trash and Log Out stay out of the app grid
+    (X-Cocon-AppGrid=false) but remain in the dock and the power button;
+    the app grid hides empty categories.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 10:18:08 +0530
+
 cocon (0~hg20261205.r232-12) unstable; urgency=medium
 
   * Add patch 0019: mixed mode. cocon-ctrl --theme light|mixed|dark;
