@@ -1,0 +1,220 @@
+Description: cocon-dash: arrow keys in the app grid; the panel button opens the overview
+ App grid: the search field keeps the focus, so typing always filters,
+ and the arrow keys move a highlight over the tiles shown (Left and
+ Right edit the text being typed until a tile is chosen; Up from the
+ first row goes back to the text); Enter launches the highlighted app,
+ else the first one as before.
+ .
+ The panel's start button is now Activities: it toggles the overview,
+ like Super (cocon-dash --toggle-overview); the dock's Show Applications
+ still opens the app grid.
+ .
+ The dash's accent colour is @theme_selected_bg_color, the name every
+ GTK 3 theme defines; @selected_bg_color is missing in Adwaita and
+ Greybird-based themes, which dropped the search field's border and the
+ ring of the current desktop.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
+--- a/dash/src/cocon-dash.c	2026-12-08 15:19:49.621718864 +0530
++++ b/dash/src/cocon-dash.c	2026-12-08 21:47:32.524991188 +0530
+@@ -55,6 +55,7 @@
+ 
+ static GtkApplication *g_app;
+ static GtkWidget *g_win, *g_search, *g_grid, *g_sidebar, *g_count;
++static void sel_clear(void);  /* keyboard selection in the app grid */
+ static GtkWidget *g_pkg_search = NULL; /* "Search in packages" (empty grid) */
+ static GtkWidget *g_pkg_label = NULL;  /* its label */
+ static GAppInfo *g_pkg_info = NULL;  /* spk-gui.desktop, NULL = not installed */
+@@ -1195,6 +1196,7 @@
+     for (guint i = 0; i < g_apps->len; i++)
+         if (app_matches(g_apps->pdata[i])) visible++;
+ 
++    sel_clear();    /* other tiles: the highlight starts again */
+     rebuild_grid(); /* re-attach matching tiles, fixed size */
+ 
+     char *txt = g_strdup_printf(
+@@ -1277,12 +1279,102 @@
+ 
+ /* Return/KP_Enter caught closest to the field: GtkSearchEntry's
+  * "activate" signal is not always enough (focus, IM, theme). */
++/* ---------- keyboard selection in the app grid ----------
++ * The search field keeps the focus, so typing always filters; the arrow
++ * keys move a highlight over the tiles shown, Enter launches it. */
++static int g_sel = -1;                /* index among the tiles shown, -1 none */
++static GtkWidget *g_sel_tile;
++
++static void sel_clear(void) {
++    if (g_sel_tile)
++        gtk_style_context_remove_class(gtk_widget_get_style_context(g_sel_tile), "kbsel");
++    g_sel_tile = NULL;
++    g_sel = -1;
++}
++
++/* the apps shown, in grid order */
++static GPtrArray *shown_apps(void) {
++    GPtrArray *s = g_ptr_array_new();
++    for (guint i = 0; i < g_apps->len; i++)
++        if (app_matches(g_apps->pdata[i]))
++            g_ptr_array_add(s, g_apps->pdata[i]);
++    return s;
++}
++
++static void sel_set(int i) {
++    GPtrArray *s = shown_apps();
++    sel_clear();
++    if (i >= 0 && s->len) {
++        g_sel = MIN(i, (int)s->len - 1);
++        g_sel_tile = ((CoconApp *)s->pdata[g_sel])->tile;
++        gtk_style_context_add_class(gtk_widget_get_style_context(g_sel_tile), "kbsel");
++        /* keep it in view */
++        GtkWidget *sw = gtk_widget_get_ancestor(g_grid, GTK_TYPE_SCROLLED_WINDOW);
++        GtkWidget *view = sw ? gtk_bin_get_child(GTK_BIN(sw)) : NULL;
++        int x, y;
++        if (view && gtk_widget_translate_coordinates(g_sel_tile, view, 0, 0, &x, &y)) {
++            GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(sw));
++            double top = gtk_adjustment_get_value(va) + y;
++            gtk_adjustment_clamp_page(va, top - 8,
++                top + gtk_widget_get_allocated_height(g_sel_tile) + 8);
++        }
++    }
++    g_ptr_array_free(s, TRUE);
++}
++
++/* An arrow key on the app grid page: TRUE when it moved the highlight. */
++static gboolean sel_move(guint key, gboolean typing) {
++    GPtrArray *s = shown_apps();
++    int n = s->len, cols = MAX(g_cols, 1);
++    g_ptr_array_free(s, TRUE);
++    if (!n)
++        return FALSE;
++    if (g_sel < 0) {
++        /* Left/Right edit the text being typed until a tile is chosen */
++        if (typing && (key == GDK_KEY_Left || key == GDK_KEY_Right))
++            return FALSE;
++        if (key == GDK_KEY_Up)
++            return TRUE;
++        sel_set(0);
++        return TRUE;
++    }
++    int i = g_sel;
++    switch (key) {
++    case GDK_KEY_Left:  i = MAX(i - 1, 0); break;
++    case GDK_KEY_Right: i = MIN(i + 1, n - 1); break;
++    case GDK_KEY_Down:  i = (i + cols < n) ? i + cols
++                          : (i / cols < (n - 1) / cols) ? n - 1 : i; break;
++    case GDK_KEY_Up:
++        if (i < cols) {             /* above the first row: back to the text */
++            sel_clear();
++            return TRUE;
++        }
++        i -= cols;
++        break;
++    default: return FALSE;
++    }
++    sel_set(i);
++    return TRUE;
++}
++
+ static gboolean on_search_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
+     (void)u;
+     if (e->keyval == GDK_KEY_Return || e->keyval == GDK_KEY_KP_Enter) {
++        if (g_sel_tile && page_is("apps")) {
++            GPtrArray *s = shown_apps();
++            CoconApp *a = g_sel < (int)s->len ? s->pdata[g_sel] : NULL;
++            g_ptr_array_free(s, TRUE);
++            if (a) {
++                launch_app(a);
++                return TRUE;
++            }
++        }
+         on_search_activate(GTK_ENTRY(w), NULL);
+         return TRUE;
+     }
++    if (page_is("apps") && (e->keyval == GDK_KEY_Left || e->keyval == GDK_KEY_Right
++            || e->keyval == GDK_KEY_Up || e->keyval == GDK_KEY_Down))
++        return sel_move(e->keyval, gtk_entry_get_text_length(GTK_ENTRY(w)) > 0);
+     return FALSE;
+ }
+ 
+@@ -1581,10 +1673,12 @@
+     gtk_css_provider_load_from_data(css,
+         "#cocon-dash entry { font-size: 18px; padding: 10px 16px; border-radius: 24px; }"
+         /* themes color the border on :focus only: keep the accent always on */
+-        "#cocon-dash entry, #cocon-dash entry:backdrop { border-color: @selected_bg_color; }"
++        "#cocon-dash entry, #cocon-dash entry:backdrop { border-color: @theme_selected_bg_color; }"
+         /* the magnifier (image.left) stuck to the text: pad both sides */
+         "#cocon-dash entry image.left { margin-left: 6px; margin-right: 8px; }"
+         "#cocon-dash button.tile { border-radius: 12px; }"
++        "#cocon-dash button.tile.kbsel { background: alpha(@theme_selected_bg_color, 0.22);"
++        " box-shadow: inset 0 0 0 2px @theme_selected_bg_color; }"
+         "#cocon-dash button.tile label { font-size: 12px; }"
+         "#cocon-dash .cat { padding: 8px 14px; border-radius: 8px; }"
+         "#cocon-dash button.top { border-radius: 20px; padding: 8px; }"
+@@ -1599,7 +1693,7 @@
+         " background: none; box-shadow: none; }"
+         "#cocon-dash button.desk:hover { border-color: rgba(255,255,255,0.35); }"
+         "#cocon-dash button.desk-current, #cocon-dash button.desk-current:hover"
+-        " { border-color: @selected_bg_color; }"
++        " { border-color: @theme_selected_bg_color; }"
+         /* the overview: on the dimmed wallpaper (on_win_draw), light text */
+         "#cocon-dash.ov { background: transparent; }"
+         "#cocon-dash.ov label.thumb-title { color: #ffffff; font-size: 13px; }"
+@@ -1609,7 +1703,7 @@
+         "#cocon-dash.ov button.thumb-close image { color: #ffffff; -gtk-icon-style: symbolic; }"
+         "#cocon-dash.ov entry, #cocon-dash.ov entry:backdrop { background: rgba(255,255,255,0.12);"
+         " color: #ffffff; border-color: rgba(255,255,255,0.22); box-shadow: none; }"
+-        "#cocon-dash.ov entry:focus { border-color: @selected_bg_color; }"
++        "#cocon-dash.ov entry:focus { border-color: @theme_selected_bg_color; }"
+         "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
+         "#cocon-dash.ov button.top { color: #ffffff; }"
+         "#cocon-dash .ov-empty { color: #888; font-size: 16px; }", -1, NULL);
+@@ -1916,6 +2010,7 @@
+     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
+     gboolean do_swipe_up = FALSE, do_swipe_down = FALSE, do_overview = FALSE;
++    gboolean do_toggle_ov = FALSE;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+@@ -1925,6 +2020,8 @@
+         /* touchpad swipes from cocon-gestures */
+         else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
+         else if (!strcmp(argv[i], "--overview")) do_overview = TRUE;
++        /* the panel's button: the overview first, like Super */
++        else if (!strcmp(argv[i], "--toggle-overview")) do_toggle_ov = TRUE;
+         else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
+     }
+     g_strfreev(argv);
+@@ -1932,6 +2029,7 @@
+     if (do_hide) dash_hide();
+     else if (do_swipe_up || do_swipe_down) dash_swipe(do_swipe_up);
+     else if (do_overview) dash_overview();
++    else if (do_toggle_ov) dash_toggle_overview();
+     else if (do_show) dash_show();
+     else if (do_toggle) dash_toggle();
+     else g_application_activate(app);
+diff -ruN base/panel/src/cocon-panel.c cur/panel/src/cocon-panel.c
+--- a/panel/src/cocon-panel.c	2026-12-08 14:04:50.413859601 +0530
++++ b/panel/src/cocon-panel.c	2026-12-08 21:37:24.701010201 +0530
+@@ -1816,7 +1816,8 @@
+     }
+ }
+ 
+-static void on_dash(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-dash --toggle"); }
++/* the overview first, like Super; the dock's button opens the app grid */
++static void on_dash(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-dash --toggle-overview"); }
+ 
+ static gboolean on_start_scroll(GtkWidget *w, GdkEventScroll *e, gpointer u) {
+     (void)w; (void)u;
+@@ -3400,7 +3401,7 @@
+     gtk_widget_set_margin_start(start, EDGE_PX);   /* off the screen edge */
+     gtk_container_add(GTK_CONTAINER(sev), start);
+     gtk_box_pack_start(GTK_BOX(start),
+-        icon_button("cocon-dash", _("Applications"), G_CALLBACK(on_dash)), FALSE, FALSE, 0);
++        icon_button("cocon-dash", _("Activities"), G_CALLBACK(on_dash)), FALSE, FALSE, 0);
+     p->desks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+     gtk_style_context_add_class(gtk_widget_get_style_context(p->desks), "desks");
+     gtk_box_pack_start(GTK_BOX(start), p->desks, FALSE, FALSE, 0);

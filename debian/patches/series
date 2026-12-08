@@ -16,3 +16,5 @@
 0020-app-grid-polish.patch
 0021-dash-overview.patch
 0022-ctrl-networkmanager-wifi.patch
+0023-session-gtk-frame-extents.patch
+0024-dash-keyboard-activities.patch

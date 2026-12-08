@@ -1,3 +1,14 @@
+cocon (0~hg20261205.r232-16) unstable; urgency=medium
+
+  * Patch 0023: cocon-session lists _GTK_FRAME_EXTENTS for Openbox when
+    session.conf says gtk-frame-extents=true, so GTK draws its client-side
+    decorations in full instead of a 4 px solid frame.
+  * Patch 0024: arrow keys in the app grid; the panel's start button
+    (Activities) opens the overview; the dash's accent colour by the name
+    every GTK 3 theme defines.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 08 Dec 2026 22:00:00 +0530
+
 cocon (0~hg20261205.r232-15) unstable; urgency=medium
 
   * Patch 0022: cocon-ctrl joins Wi-Fi networks through NetworkManager

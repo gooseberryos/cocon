@@ -1,0 +1,103 @@
+Description: cocon-session: gtk-frame-extents option, full GTK decorations on Openbox
+ GTK 3 draws its client-side decorations in full (a thin border, rounded
+ corners, its own shadow and resize edges in the shadow) only when the
+ window manager lists _GTK_FRAME_EXTENTS in _NET_SUPPORTED. Openbox does
+ not, so headerbar windows and menus got GTK's fallback: a 4 px solid
+ grey frame, which a compositor with rounded corners then cut at the
+ corners (menus lost their border there).
+ .
+ With gtk-frame-extents=true in session.conf, the session appends the
+ atom to the list once the window manager is up, before the autostart,
+ and again whenever the list is set anew (openbox --restart). Openbox
+ does not read the extents: GTK drops them for maximized and tiled
+ windows, so those fill the screen exactly. Off by default.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
+--- a/session/src/cocon-session.c	2026-12-08 14:04:50.389859602 +0530
++++ b/session/src/cocon-session.c	2026-12-08 21:44:04.864997684 +0530
+@@ -163,6 +163,7 @@
+ 
+ static char wm_cmd[256] = "openbox";
+ static char comp_cmd[256] = "";   /* compositor, empty or "none": none */
++static int frame_extents;         /* gtk-frame-extents=true, see announce_frame_extents() */
+ 
+ static void conf_read(const char *path) {
+ 	FILE *f = fopen(path, "r");
+@@ -179,6 +180,8 @@
+ 			snprintf(wm_cmd, sizeof wm_cmd, "%s", v);
+ 		else if (!strcmp(k, "compositor"))
+ 			snprintf(comp_cmd, sizeof comp_cmd, "%s", v);
++		else if (!strcmp(k, "gtk-frame-extents"))
++			frame_extents = !strcmp(v, "true") || !strcmp(v, "1");
+ 	}
+ 	fclose(f);
+ }
+@@ -545,6 +548,38 @@
+ /* EWMH: the root property names a window that names itself. A dead WM
+  * leaves the root property behind when X is not reset: its window is
+  * gone (BadWindow, ignored by x_error) and the check fails. */
++/* GTK 3 draws its client-side decorations in full (thin border, rounded
++ * corners, its own shadow, resize edges in the shadow) only when the
++ * window manager lists _GTK_FRAME_EXTENTS in _NET_SUPPORTED, and falls
++ * back to a 4 px solid frame otherwise. Openbox does not list it; with
++ * gtk-frame-extents=true the session adds it, once the window manager
++ * is up and again whenever the list is set anew (openbox --restart).
++ * Openbox does not read the extents: GTK removes them when a window is
++ * maximized or tiled, and a placed window keeps its shadow inside. */
++static Atom a_supported, a_frame_extents;
++
++static void announce_frame_extents(void) {
++	if (!frame_extents)
++		return;
++	Atom type;
++	int fmt;
++	unsigned long n = 0, after;
++	unsigned char *data = NULL;
++	int found = 0;
++	if (XGetWindowProperty(dpy, DefaultRootWindow(dpy), a_supported, 0, 4096,
++			False, XA_ATOM, &type, &fmt, &n, &after, &data) != Success)
++		return;
++	if (type == XA_ATOM && fmt == 32)
++		for (unsigned long i = 0; i < n && !found; i++)
++			found = ((Atom *)data)[i] == a_frame_extents;
++	int listed = data && type == XA_ATOM;   /* a window manager set the list */
++	if (data)
++		XFree(data);
++	if (listed && !found)
++		XChangeProperty(dpy, DefaultRootWindow(dpy), a_supported, XA_ATOM,
++			32, PropModeAppend, (unsigned char *)&a_frame_extents, 1);
++}
++
+ static int wm_running(void) {
+ 	Window w = check_prop(DefaultRootWindow(dpy));
+ 	if (w == None)
+@@ -558,6 +593,7 @@
+  * compositor holds the _NET_WM_CM_Sn selection, COMP_WAIT_MS at most:
+  * GTK applications choose an alpha visual once, when they start. */
+ static void session_apps(void) {
++	announce_frame_extents();   /* before the first GTK window */
+ 	char sel[32];
+ 	int scr = DefaultScreen(dpy);
+ 	snprintf(sel, sizeof sel, "_NET_WM_CM_S%d", scr);
+@@ -799,6 +835,8 @@
+ 	XSetIOErrorHandler(x_io_error);
+ 	XSetErrorHandler(x_error);
+ 	a_wm_check = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
++	a_supported = XInternAtom(dpy, "_NET_SUPPORTED", False);
++	a_frame_extents = XInternAtom(dpy, "_GTK_FRAME_EXTENTS", False);
+ 	XSelectInput(dpy, DefaultRootWindow(dpy), PropertyChangeMask);
+ 
+ 	/* XSETTINGS from settings.ini, followed with inotify */
+@@ -863,6 +901,9 @@
+ 					&& wm_deadline && wm_running()) {
+ 				wm_deadline = 0;
+ 				session_apps();
++			} else if (ev.type == PropertyNotify && ev.xproperty.atom == a_supported
++					&& ev.xproperty.state == PropertyNewValue && !wm_deadline) {
++				announce_frame_extents();   /* the list set anew */
+ 			} else if (ev.type == SelectionClear && ev.xselectionclear.window == xs_win) {
+ 				msg("XSETTINGS selection taken by another manager");
+ 				XDestroyWindow(dpy, xs_win);
