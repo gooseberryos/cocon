@@ -1,0 +1,204 @@
+Description: Gooseberry polish: quick settings, dock, password, editor, clock
+ - cocon-ctrl: the System Monitor button shows a white symbolic icon (the
+   full-colour icon read as a blurred box at 16 px on the dark menu); the
+   network and memory tiles lose the frame's border.
+ - cocon-dock: in the light style, a soft shadow under the icons keeps
+   white and light grey icons apart from the light background.
+ - cocon-su: the desktop shows dimmed behind the prompt (a translucent
+   window with a compositor, instead of solid black), and the prompt is a
+   dark rounded card with GNOME-like buttons and field.
+ - cocon-edit: the window title says "Text Editor"; the menu entry's
+   description is a plain "Edit text files and code".
+ - cocon-panel: [clock] 24h=true gives 24-hour time whatever the locale
+   (GNOME's default), read key by key like the look keys.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-09
+---
+--- a/ctrl/src/cocon-ctrl.c	2026-12-09 16:00:59.146938979 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-09 16:22:20.150898909 +0530
+@@ -2802,9 +2802,17 @@
+     if (!ai)
+         return NULL;
+     GtkWidget *b = gtk_button_new_with_label(label);
+-    GIcon *ic = g_app_info_get_icon(G_APP_INFO(ai));
++    /* a symbolic icon, white on the dark menu: a full-colour app icon at
++     * 16 px reads as a blurred box */
++    GIcon *ic = !strcmp(desktop_id, "cocon-mon.desktop")
++        ? g_themed_icon_new("utilities-system-monitor-symbolic") : NULL;
++    if (!ic) {
++        ic = g_app_info_get_icon(G_APP_INFO(ai));
++        if (ic) g_object_ref(ic);
++    }
+     if (ic) {
+         GtkWidget *img = gtk_image_new_from_gicon(ic, GTK_ICON_SIZE_BUTTON);
++        g_object_unref(ic);
+         gtk_button_set_image(GTK_BUTTON(b), img);
+         gtk_button_set_always_show_image(GTK_BUTTON(b), TRUE);
+     }
+@@ -3071,6 +3079,8 @@
+         "#cocon-ctrl button:disabled, #cocon-ctrl button:disabled label { color: alpha(#ffffff, 0.4); }"
+         "#cocon-ctrl button image { color: #ffffff; }"
+         "#cocon-ctrl .stat { background: alpha(#ffffff, 0.07); border: none; border-radius: 14px; }"
++        /* a GtkFrame draws its border on a child node */
++        "#cocon-ctrl .stat > border { border: none; border-radius: 14px; box-shadow: none; }"
+         "#cocon-ctrl .statname { color: alpha(#ffffff, 0.65); font-size: 11px; }"
+         "#cocon-ctrl .statval { color: #ffffff; font-size: 13px; }"
+         "#cocon-ctrl button.sess { padding: 8px 12px; }"
+--- a/dock/src/cocon-dock.c	2026-12-09 14:27:29.967114437 +0530
++++ b/dock/src/cocon-dock.c	2026-12-09 16:25:37.350892740 +0530
+@@ -1457,13 +1457,17 @@
+         "#cocon-dock .run-dot { min-width: 4px; min-height: 4px; border-radius: 2px;"
+         "  background: rgba(%d,%d,%d,0.85); }"
+         "#cocon-dock separator.run-sep { background: rgba(%d,%d,%d,0.22);"
+-        "  min-width: 1px; min-height: 1px; margin: 2px 6px; }",
++        "  min-width: 1px; min-height: 1px; margin: 2px 6px; }"
++        /* light dock: a soft shadow keeps light icons (white, light grey)
++         * apart from the light background */
++        "%s",
+         (int)(bg.red * 255), (int)(bg.green * 255), (int)(bg.blue * 255), a,
+         g_left ? 0 : CORNER_R, dock_radius(),
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
+         (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
+-        (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
++        (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255),
++        dark ? "" : "#cocon-dock button image { -gtk-icon-shadow: 0 1px 2px rgba(0,0,0,0.35); }");
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+     g_free(css);
+     return G_SOURCE_REMOVE;
+--- a/edit/data/cocon-edit.desktop	2026-12-09 14:27:29.971114437 +0530
++++ b/edit/data/cocon-edit.desktop	2026-12-09 16:24:33.326894743 +0530
+@@ -12,12 +12,7 @@
+ GenericName[de]=Texteditor
+ GenericName[ko]=텍스트 편집기
+ GenericName[tr]=Metin Düzenleyici
+-Comment=Edit text and code, read Markdown, follow files changed by agents
+-Comment[zh_CN]=编辑文本和代码、阅读 Markdown，并跟踪代理修改的文件
+-Comment[fr]=Éditer du texte et du code, lire du Markdown, suivre les fichiers modifiés par des agents
+-Comment[de]=Text und Code bearbeiten, Markdown lesen, von Agenten geänderte Dateien verfolgen
+-Comment[ko]=텍스트와 코드를 편집하고 Markdown을 읽으며, 에이전트가 수정하는 파일을 바로 보여 줍니다
+-Comment[tr]=Metin ve kod düzenleyin, Markdown önizleyin, aracılar tarafından değiştirilen dosyaları takip edin
++Comment=Edit text files and code
+ Exec=cocon-edit %F
+ Icon=cocon-edit
+ Terminal=false
+--- a/edit/src/cocon-edit.c	2026-12-09 14:27:29.971114437 +0530
++++ b/edit/src/cocon-edit.c	2026-12-09 16:24:33.318894743 +0530
+@@ -443,7 +443,7 @@
+     else
+         sub = g_strdup(dir ? dir : "");
+     gtk_header_bar_set_subtitle(GTK_HEADER_BAR(g_hb), sub);
+-    gchar *wt = g_strdup_printf("%s - %s", t, _("Cocon Edit"));
++    gchar *wt = g_strdup_printf("%s - %s", t, _("Text Editor"));
+     gtk_window_set_title(GTK_WINDOW(g_win), wt);
+     g_free(wt);
+     g_free(sub);
+@@ -5778,7 +5778,7 @@
+ 
+     g_win = gtk_application_window_new(g_app);
+     gtk_widget_set_name(g_win, "cocon-edit");
+-    gtk_window_set_title(GTK_WINDOW(g_win), _("Cocon Edit"));
++    gtk_window_set_title(GTK_WINDOW(g_win), _("Text Editor"));
+     gtk_window_set_icon_name(GTK_WINDOW(g_win), "cocon-edit");
+     gtk_window_set_default_size(GTK_WINDOW(g_win), s_width, s_height);
+     g_signal_connect(g_win, "delete-event", G_CALLBACK(on_delete), NULL);
+--- a/panel/src/cocon-panel.c	2026-12-09 14:27:30.003114436 +0530
++++ b/panel/src/cocon-panel.c	2026-12-09 16:29:24.782885626 +0530
+@@ -77,6 +77,7 @@
+     char     *format;        /* strftime override, NULL = locale */
+     gboolean  weeks;         /* week numbers in the calendar */
+     gboolean  clock_right;   /* clock at the right end, else centered */
++    gboolean  h24;           /* 24-hour time whatever the locale (as GNOME) */
+     gboolean  titles;        /* window titles, else icons only */
+     gboolean list;           /* [windows] list=false: no window buttons (a dock lists them) */
+     gboolean  all_desktops;  /* list windows of every desktop */
+@@ -186,6 +187,11 @@
+     g_cfg.seconds = kf_bool(kf, "clock", "seconds", FALSE);
+     g_cfg.weeks = kf_bool(kf, "clock", "weeks", FALSE);
+     g_cfg.clock_right = kf_bool(kf, "clock", "right", FALSE);
++    /* key by key (as the look keys): a user's file written by a mode
++     * switch keeps the system's choice */
++    char *h24 = group_key(kf, "clock", "24h");
++    g_cfg.h24 = h24 && (!g_ascii_strcasecmp(h24, "true") || !strcmp(h24, "1"));
++    g_free(h24);
+     g_free(g_cfg.format);
+     g_cfg.format = g_key_file_get_string(kf, "clock", "format", NULL);
+     if (g_cfg.format) {
+@@ -783,7 +789,7 @@
+         markup = s ? g_markup_escape_text(s, -1) : g_strdup("?");
+         g_free(s);
+     } else {
+-        gboolean h12 = locale_12h();
++        gboolean h12 = !g_cfg.h24 && locale_12h();
+         const char *tf = g_cfg.seconds ? (h12 ? "%-l:%M:%S %p" : "%H:%M:%S")
+                                        : (h12 ? "%-l:%M %p" : "%H:%M");
+         char *t = tfmt(now, tf);
+@@ -1050,7 +1056,7 @@
+     char *head;
+     if (with_time) {
+         GDateTime *dt = g_date_time_new_from_unix_local(n->time / G_USEC_PER_SEC);
+-        char *t = tfmt(dt, locale_12h() ? "%-l:%M %p" : "%H:%M");
++        char *t = tfmt(dt, !g_cfg.h24 && locale_12h() ? "%-l:%M %p" : "%H:%M");
+         head = name ? g_strdup_printf("%s  ·  %s", name, t) : g_strdup(t);
+         g_free(t);
+         g_date_time_unref(dt);
+--- a/su/src/cocon-su.c	2026-12-09 14:27:29.995114436 +0530
++++ b/su/src/cocon-su.c	2026-12-09 16:25:12.482893518 +0530
+@@ -157,11 +157,22 @@
+     GtkCssProvider *css = gtk_css_provider_new();
+     /* Without a compositor the alpha renders as solid black: fine. */
+     gtk_css_provider_load_from_data(css,
+-        "#cocon-su { background-color: rgba(0,0,0,0.78); }"
+-        /* light text whatever the GTK theme, the overlay is always dark */
+-        "#cocon-su > box > label { color: #e6e8ed; }"
+-        "#cocon-su button { padding: 10px 18px; font-size: 13px; }"
+-        "#cocon-su entry { padding: 8px; font-size: 14px; }", -1, NULL);
++        "#cocon-su { background-color: rgba(0,0,0,0.55); }"
++        /* a dark rounded card on the dimmed desktop, as GNOME's password
++         * dialog; light text whatever the GTK theme */
++        "#su-card { background-color: #2e2e32; border-radius: 18px;"
++        " box-shadow: 0 6px 24px rgba(0,0,0,0.45); }"
++        "#su-card > label { color: #e6e8ed; }"
++        "#su-card image { color: #e6e8ed; }"
++        "#su-card button { padding: 10px 18px; font-size: 13px; border: none;"
++        " border-radius: 999px; background-image: none; box-shadow: none;"
++        " text-shadow: none; background-color: alpha(#ffffff, 0.10); color: #ffffff; }"
++        "#su-card button:hover { background-color: alpha(#ffffff, 0.16); }"
++        "#su-card button.suggested-action { background-color: @theme_selected_bg_color; }"
++        "#su-card entry { padding: 8px; font-size: 14px; border-radius: 10px;"
++        " background-image: none; background-color: alpha(#ffffff, 0.10); color: #ffffff;"
++        " border-color: alpha(#ffffff, 0.18); box-shadow: none; }"
++        "#su-card entry:focus { border-color: @theme_selected_bg_color; }", -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     g_object_unref(css);
+@@ -174,6 +185,12 @@
+     gtk_window_set_keep_above(GTK_WINDOW(ui.win), TRUE);
+     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(ui.win), TRUE);
+     gtk_window_stick(GTK_WINDOW(ui.win));
++    /* translucent with a compositor: the desktop shows dimmed behind the
++     * card (without one, the background is plain dark) */
++    GdkScreen *scr = gtk_widget_get_screen(ui.win);
++    GdkVisual *rgba = gdk_screen_get_rgba_visual(scr);
++    if (rgba && gdk_screen_is_composited(scr))
++        gtk_widget_set_visual(ui.win, rgba);
+     /* screen size too: fullscreen needs a window manager */
+     GdkRectangle g;
+     gdk_monitor_get_geometry(gdk_display_get_primary_monitor(gdk_display_get_default())
+@@ -188,11 +205,12 @@
+     gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+     gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+     gtk_widget_set_size_request(box, 420, -1);
+-    gtk_container_set_border_width(GTK_CONTAINER(box), 36);
++    gtk_container_set_border_width(GTK_CONTAINER(box), 32);
++    gtk_widget_set_name(box, "su-card");
+     gtk_container_add(GTK_CONTAINER(ui.win), box);
+ 
+-    GtkWidget *img = gtk_image_new_from_icon_name("cocon-password", GTK_ICON_SIZE_DIALOG);
+-    gtk_image_set_pixel_size(GTK_IMAGE(img), 64);
++    GtkWidget *img = gtk_image_new_from_icon_name("dialog-password-symbolic", GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), 48);
+     gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
+ 
+     /* What runs: the program name, the helper path is noise */

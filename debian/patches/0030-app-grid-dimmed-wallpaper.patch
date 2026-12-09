@@ -1,0 +1,316 @@
+Description: App grid and overview polish
+ - The app grid shares the overview's look, as in GNOME: the dimmed
+   wallpaper (read from its file when the app grid opens first), white
+   tile labels and categories, light hover and checked backgrounds. The
+   theme-colour rules are added one priority below, so they no longer
+   cover these (at equal priority the last provider wins).
+ - The first Show Applications after login opened an empty page: GtkStack
+   ignores a page that is not shown yet, and before the window's first
+   show_all the app grid page was hidden. The page is shown before the
+   switch.
+ - The dash takes the keyboard focus when it opens: presented with the X
+   server's current time, so Openbox's focus stealing prevention does not
+   refuse it and the typed search goes to the dash.
+ - Search results are ordered: apps whose name (or a word of it) starts
+   with the query first, then apps whose name holds every word, then the
+   other matches (description, keywords, command), alphabetical within
+   each group. Enter and the arrow keys follow the same order.
+ - Overview: rows of window pictures are centered (also a shorter last
+   row); each picture's button hugs the picture, so its close button sits
+   on the picture's corner; no dashed edge at the ends of scrolled lists.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-09
+---
+--- a/dash/src/cocon-dash.c	2026-12-09 16:00:59.146938979 +0530
++++ b/dash/src/cocon-dash.c	2026-12-09 16:59:51.682828479 +0530
+@@ -48,6 +48,7 @@
+     char       *name;        /* display name */
+     char       *comment;     /* description */
+     char       *folded;      /* name+comment+keywords+exec, casefolded, for search */
++    char       *fname;       /* name only, casefolded: ranks name matches first */
+     char       *cats;        /* .desktop Categories=, ";" separated */
+     GIcon      *icon;        /* owned ref (may be NULL) */
+     GtkWidget  *tile;        /* grid button (detached when filtered out) */
+@@ -131,7 +132,7 @@
+     g_clear_object(&a->info);
+     g_clear_object(&a->icon);
+     if (a->tile) g_object_unref(a->tile); /* our ref (remove/re-attach) */
+-    g_free(a->name); g_free(a->comment); g_free(a->folded); g_free(a->cats);
++    g_free(a->name); g_free(a->comment); g_free(a->folded); g_free(a->fname); g_free(a->cats);
+     g_free(a);
+ }
+ 
+@@ -161,6 +162,7 @@
+         a->comment = g_strdup(c ? c : "");
+         a->cats = g_strdup(g_desktop_app_info_get_categories(dinfo));
+         a->folded = build_folded(info, a->cats);
++        a->fname = fold_str(a->name);
+         a->icon = g_app_info_get_icon(info);
+         if (a->icon) g_object_ref(a->icon);
+         g_ptr_array_add(g_apps, a);
+@@ -359,6 +361,7 @@
+ /* thumbnail box, set by overview_layout() from the screen size and the
+  * number of windows, so a few windows fill the screen like GNOME's */
+ static int g_thumb_w = 360, g_thumb_h = 230;
++static int g_ov_cols = 4; /* thumbnails per row (overview_layout) */
+ #define DESK_W 168   /* desktop previews in the strip */
+ 
+ static Display *xdpy(void) {
+@@ -594,7 +597,14 @@
+     gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
+     gtk_widget_set_focus_on_click(btn, FALSE);
+     gtk_style_context_add_class(gtk_widget_get_style_context(btn), "thumb");
+-    gtk_widget_set_size_request(btn, g_thumb_w + 16, g_thumb_h + 16);
++    /* the button hugs the picture (not the screen-shaped box), so the
++     * close button sits on the picture's corner */
++    if (pb)
++        gtk_widget_set_size_request(btn, gdk_pixbuf_get_width(pb) + 16,
++                                    gdk_pixbuf_get_height(pb) + 16);
++    else
++        gtk_widget_set_size_request(btn, g_thumb_w + 16, g_thumb_h + 16);
++    gtk_widget_set_halign(ov, GTK_ALIGN_CENTER);
+     GtkWidget *img = pb ? gtk_image_new_from_pixbuf(pb)
+                         : gtk_image_new_from_icon_name("application-x-executable",
+                                                        GTK_ICON_SIZE_DIALOG);
+@@ -679,8 +689,7 @@
+     if (bw > maxw) { bh = bh * maxw / bw; bw = maxw; }
+     g_thumb_w = bw;
+     g_thumb_h = bh;
+-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(g_windows),
+-        MAX(1, (aw + gap) / (bw + pad + gap)));
++    g_ov_cols = MAX(1, (aw + gap) / (bw + pad + gap));
+ }
+ 
+ static gboolean wants_thumb(Window w, Window self) {
+@@ -858,8 +867,19 @@
+         g_array_append_val(mine, w);
+     }
+     overview_layout(mine->len);
+-    for (guint i = 0; i < mine->len; i++)
+-        gtk_container_add(GTK_CONTAINER(g_windows), make_thumb(g_array_index(mine, Window, i)));
++    /* rows of thumbnails, each row centered (also a shorter last row) */
++    GtkWidget *row = NULL;
++    for (guint i = 0; i < mine->len; i++) {
++        if (i % g_ov_cols == 0) {
++            row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 32);
++            gtk_widget_set_halign(row, GTK_ALIGN_CENTER);
++            gtk_box_pack_start(GTK_BOX(g_windows), row, FALSE, FALSE, 0);
++        }
++        GtkWidget *card = make_thumb(g_array_index(mine, Window, i));
++        gtk_widget_set_valign(card, GTK_ALIGN_END);
++        gtk_box_pack_start(GTK_BOX(row), card, FALSE, FALSE, 0);
++    }
++    gtk_widget_show_all(g_windows);
+     overview_desks(cur, count, list, n, self);
+     gdk_x11_display_error_trap_pop_ignored(gdk_display_get_default());
+     gtk_widget_set_visible(g_ov_empty, mine->len == 0);
+@@ -904,11 +924,15 @@
+ 
+ static void set_page(const char *name) {
+     if (!g_stack) return;
+-    /* the overview is drawn on the dimmed wallpaper (on_win_draw) */
+-    GtkStyleContext *wc = gtk_widget_get_style_context(g_win);
+-    if (!strcmp(name, "overview")) gtk_style_context_add_class(wc, "ov");
+-    else gtk_style_context_remove_class(wc, "ov");
++    /* both pages are drawn on the dimmed wallpaper (on_win_draw), like
++     * GNOME's overview and app grid */
++    gtk_style_context_add_class(gtk_widget_get_style_context(g_win), "ov");
+     if (page_is(name)) return;
++    /* GtkStack ignores a page that is not shown yet: before the window's
++     * first show_all the app grid page is hidden, and the first Show
++     * Applications stayed on the (empty) overview page */
++    GtkWidget *page = gtk_stack_get_child_by_name(GTK_STACK(g_stack), name);
++    if (page && !gtk_widget_get_visible(page)) gtk_widget_show_all(page);
+     gtk_stack_set_visible_child_name(GTK_STACK(g_stack), name);
+     if (!strcmp(name, "overview")) {
+         gtk_label_set_text(GTK_LABEL(g_hint),
+@@ -936,6 +960,22 @@
+     gtk_window_resize(GTK_WINDOW(g_win), g.width, g.height);
+ }
+ 
++/* Keyboard focus for the dash once it is mapped. A present without a
++ * timestamp (the dash is opened by a command: dock, panel, gestures) can
++ * be refused by Openbox's focus stealing prevention, and the typed text
++ * went to no window: the X server's current time is always new enough. */
++static gboolean focus_dash(gpointer u) {
++    (void)u;
++    if (!g_win || !gtk_widget_get_visible(g_win)) return G_SOURCE_REMOVE;
++    /* no gtk_window_is_active() test: it can still say TRUE from before
++     * the dash hid itself (launching an app), while another window has
++     * the focus now */
++    GdkWindow *gw = gtk_widget_get_window(g_win);
++    if (gw)
++        gtk_window_present_with_time(GTK_WINDOW(g_win), gdk_x11_get_server_time(gw));
++    return G_SOURCE_REMOVE;
++}
++
+ static void dash_present(void) {
+     /* GNOME-style search reset on every open */
+     if (g_apps_dirty) { reload_apps(); refilter(); }
+@@ -954,6 +994,8 @@
+         g_idle_add(show_sync, NULL);
+         g_timeout_add(300, show_sync, NULL);
+     }
++    g_timeout_add(60, focus_dash, NULL);
++    g_timeout_add(250, focus_dash, NULL);
+     if (g_search) gtk_widget_grab_focus(g_search);
+ }
+ 
+@@ -1204,6 +1246,39 @@
+     return TRUE;
+ }
+ 
++/* Search order: apps whose name starts with the query (or a word of the
++ * name does), then apps whose name holds every word, then the other
++ * matches (description, keywords, command). Alphabetical within each. */
++static int app_rank(CoconApp *a) {
++    if (!g_words) return 0;
++    const char *first = NULL;
++    gboolean all = TRUE;
++    for (int w = 0; g_words[w]; w++) {
++        if (!g_words[w][0]) continue;
++        if (!first) first = g_words[w];
++        if (!strstr(a->fname, g_words[w])) all = FALSE;
++    }
++    if (!first) return 0;
++    if (!all) return 2;
++    const char *p = a->fname;
++    for (const char *h = strstr(p, first); h; h = strstr(h + 1, first))
++        if (h == p || !g_unichar_isalnum(g_utf8_get_char(g_utf8_prev_char(h))))
++            return 0;
++    return 1;
++}
++
++/* the apps shown, in grid order (g_apps is alphabetical: the sort is
++ * stable by rank) */
++static GPtrArray *shown_apps(void) {
++    GPtrArray *s = g_ptr_array_new();
++    for (int r = 0; r <= 2; r++)
++        for (guint i = 0; i < g_apps->len; i++) {
++            CoconApp *a = g_apps->pdata[i];
++            if (app_matches(a) && app_rank(a) == r) g_ptr_array_add(s, a);
++        }
++    return s;
++}
++
+ #define TILE_W 128      /* tile: fixed size, never stretched */
+ #define TILE_H 120
+ #define TILE_STRIDE 136 /* TILE_W + column spacing */
+@@ -1249,13 +1324,12 @@
+     for (GList *l = kids; l; l = l->next)
+         gtk_container_remove(GTK_CONTAINER(g_grid), GTK_WIDGET(l->data));
+     g_list_free(kids);
+-    int n = 0;
+-    for (guint i = 0; i < g_apps->len; i++) {
+-        CoconApp *a = g_apps->pdata[i];
+-        if (!app_matches(a)) continue;
++    GPtrArray *shown = shown_apps();
++    for (guint n = 0; n < shown->len; n++) {
++        CoconApp *a = shown->pdata[n];
+         gtk_grid_attach(GTK_GRID(g_grid), a->tile, n % g_cols, n / g_cols, 1, 1);
+-        n++;
+     }
++    g_ptr_array_free(shown, TRUE);
+ }
+ 
+ static void refilter(void) {
+@@ -1335,10 +1409,10 @@
+  * or search the web when no app matches. */
+ static void on_search_activate(GtkEntry *e, gpointer u) {
+     (void)e; (void)u;
+-    for (guint i = 0; i < g_apps->len; i++) {
+-        CoconApp *a = g_apps->pdata[i];
+-        if (app_matches(a)) { launch_app(a); return; }
+-    }
++    GPtrArray *shown = shown_apps();
++    CoconApp *first = shown->len ? shown->pdata[0] : NULL;
++    g_ptr_array_free(shown, TRUE);
++    if (first) { launch_app(first); return; }
+     if (g_web_search && gtk_widget_get_visible(g_web_search))
+         on_web_search_clicked(NULL, NULL);
+     else if (g_pkg_search && gtk_widget_get_visible(g_pkg_search))
+@@ -1391,15 +1465,6 @@
+     g_sel = -1;
+ }
+ 
+-/* the apps shown, in grid order */
+-static GPtrArray *shown_apps(void) {
+-    GPtrArray *s = g_ptr_array_new();
+-    for (guint i = 0; i < g_apps->len; i++)
+-        if (app_matches(g_apps->pdata[i]))
+-            g_ptr_array_add(s, g_apps->pdata[i]);
+-    return s;
+-}
+-
+ static void sel_set(int i) {
+     GPtrArray *s = shown_apps();
+     sel_clear();
+@@ -1726,13 +1791,18 @@
+     g_idle_add(dash_theme_css, NULL);
+ }
+ 
+-/* The overview's background, under the widgets: the wallpaper, dimmed,
+- * so the windows' pictures stand out and the real windows stay hidden.
+- * Without a wallpaper picture it is a plain dark color. */
++/* The background of the overview and the app grid, under the widgets:
++ * the wallpaper, dimmed, so the windows' pictures and the app icons stand
++ * out and the real windows stay hidden. The overview takes the picture of
++ * the desktop window (overview_desks); the app grid, opened first, reads
++ * the wallpaper file. Without a wallpaper picture it is a plain dark
++ * color. */
+ static gboolean on_win_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
+     (void)u;
+     if (!gtk_style_context_has_class(gtk_widget_get_style_context(w), "ov"))
+         return FALSE;
++    if (!g_ov_wall && g_mon_rect.width > 0)
++        g_ov_wall = wallpaper_from_file(g_mon_rect.width, g_mon_rect.height);
+     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
+     if (g_ov_wall) {
+         /* the wallpaper as on the monitor: the dash covers only the work
+@@ -1810,13 +1880,29 @@
+         "#cocon-dash.ov entry:focus { border-color: @theme_selected_bg_color; }"
+         "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
+         "#cocon-dash.ov button.top { color: #ffffff; }"
++        /* the app grid on the dimmed wallpaper: light labels */
++        "#cocon-dash.ov button.tile, #cocon-dash.ov button.tile label,"
++        " #cocon-dash.ov button.pkg-search label, #cocon-dash.ov #web-search label, #cocon-dash.ov .cat,"
++        " #cocon-dash.ov .cat label { color: #ffffff; }"
++        "#cocon-dash.ov .cat:not(:checked) label { color: rgba(255,255,255,0.8); }"
++        "#cocon-dash.ov button.tile:hover, #cocon-dash.ov button.pkg-search:hover, #cocon-dash.ov #web-search:hover,"
++        " #cocon-dash.ov .cat:hover { background: rgba(255,255,255,0.12); }"
++        "#cocon-dash.ov .cat:checked { background: rgba(255,255,255,0.18);"
++        " border-color: transparent; box-shadow: none; }"
++        /* no dashed "more content" edge at the ends of the scrolled lists */
++        "#cocon-dash scrolledwindow undershoot.top, #cocon-dash scrolledwindow undershoot.bottom,"
++        " #cocon-dash scrolledwindow overshoot.top, #cocon-dash scrolledwindow overshoot.bottom"
++        " { background: none; box-shadow: none; }"
+         "#cocon-dash .ov-empty { color: #888; font-size: 16px; }", -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     gtk_widget_set_name(g_win, "cocon-dash");
+     g_theme_css = gtk_css_provider_new();
++    /* one below the rules above: at the same priority the provider added
++     * last wins whatever the selectors, and the theme's dark text would
++     * cover the white labels of the app grid on the dimmed wallpaper */
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+-        GTK_STYLE_PROVIDER(g_theme_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++        GTK_STYLE_PROVIDER(g_theme_css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION - 1);
+     dash_theme_css(NULL);
+     g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
+         G_CALLBACK(on_theme_changed), NULL);
+@@ -1872,13 +1958,7 @@
+     gtk_box_pack_start(GTK_BOX(ovbox), ovscroll, TRUE, TRUE, 0);
+     GtkWidget *ovinner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+     gtk_container_add(GTK_CONTAINER(ovscroll), ovinner);
+-    g_windows = gtk_flow_box_new();
+-    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(g_windows), GTK_SELECTION_NONE);
+-    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(g_windows), TRUE);
+-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(g_windows), 4);
+-    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(g_windows), 24);
+-    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(g_windows), 24);
+-    gtk_widget_set_halign(g_windows, GTK_ALIGN_CENTER);
++    g_windows = gtk_box_new(GTK_ORIENTATION_VERTICAL, 32);
+     gtk_widget_set_valign(g_windows, GTK_ALIGN_START);
+     gtk_box_pack_start(GTK_BOX(ovinner), g_windows, FALSE, FALSE, 24);
+     g_ov_empty = gtk_label_new(_("No open windows on this desktop"));

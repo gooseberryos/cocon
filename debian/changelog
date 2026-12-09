@@ -1,3 +1,17 @@
+cocon (0~hg20261205.r232-22) unstable; urgency=medium
+
+  * Patch 0030: the app grid on the dimmed wallpaper like the overview;
+    the first Show Applications after login no longer opens an empty
+    page, white app grid labels, and the dash always takes the keyboard
+    focus (the typed search went nowhere); search results with a name
+    match first; overview rows centered and close buttons on the window
+    pictures' corners.
+  * Patch 0031: symbolic System Monitor icon and borderless tiles in the
+    quick settings; icon shadow on the light dock; cocon-su on the dimmed
+    desktop in a dark card; "Text Editor" title; [clock] 24h option.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Wed, 09 Dec 2026 16:29:49 +0530
+
 cocon (0~hg20261205.r232-21) unstable; urgency=medium
 
   * Patch 0029: GNOME look for the quick settings of cocon-ctrl (dark,
