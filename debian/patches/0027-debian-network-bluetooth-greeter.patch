@@ -1,0 +1,544 @@
+Description: Debian desktop status: NetworkManager, PipeWire, BlueZ
+ - cocon-panel: the network icon follows NetworkManager over D-Bus (a
+   cached GDBusProxy, no polling or fork): connecting, Wi-Fi off,
+   airplane mode, no internet. A captive portal opens the browser on the
+   connectivity check URL once, which the portal redirects to its
+   sign-in page. PipeWire's PulseAudio server (pipewire-pulse) counts as
+   a PulseAudio server for the volume.
+ - cocon-ctrl: join a hidden Wi-Fi network (name and optional password).
+   The connection is added marked hidden, then brought up: NetworkManager
+   probes for the name while activating it (nmcli's own probe scan is
+   refused right after the list's scan). The password goes to
+   `connection up --ask` on its standard input, as for the others. Without
+   trame, Bluetooth is switched with rfkill and bluetoothctl (no root:
+   /dev/rfkill belongs to the seat user) and Devices opens Blueman.
+ - cocon-dm: the greeter follows screen changes (xrandr, monitor
+   plugged in or out): it covers the new primary monitor and scales its
+   background again.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-09
+---
+--- a/panel/src/cocon-panel.c	2026-12-09 05:43:13.912098399 +0530
++++ b/panel/src/cocon-panel.c	2026-12-09 05:46:27.724092336 +0530
+@@ -1877,6 +1877,91 @@
+     return g_strstrip(s);
+ }
+ 
++/* NetworkManager, when it runs: its State and radio switches give the
++ * icons the kernel route table cannot (connecting, Wi-Fi off, airplane
++ * mode, no internet). A GDBusProxy keeps the properties cached and up to
++ * date from PropertiesChanged, so reading them costs nothing. */
++enum { NM_UNKNOWN = 0, NM_ASLEEP = 10, NM_DISCONNECTED = 20, NM_DISCONNECTING = 30,
++       NM_CONNECTING = 40, NM_CONNECTED_LOCAL = 50, NM_CONNECTED_SITE = 60,
++       NM_CONNECTED_GLOBAL = 70 };
++static GDBusProxy *g_nm;
++
++static guint nm_uint(const char *prop, guint def) {
++    GVariant *v = g_nm ? g_dbus_proxy_get_cached_property(g_nm, prop) : NULL;
++    if (!v) return def;
++    guint r = g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32) ? g_variant_get_uint32(v) : def;
++    g_variant_unref(v);
++    return r;
++}
++
++static gboolean nm_bool(const char *prop, gboolean def) {
++    GVariant *v = g_nm ? g_dbus_proxy_get_cached_property(g_nm, prop) : NULL;
++    if (!v) return def;
++    gboolean r = g_variant_is_of_type(v, G_VARIANT_TYPE_BOOLEAN) ? g_variant_get_boolean(v) : def;
++    g_variant_unref(v);
++    return r;
++}
++
++/* NetworkManager is there (owns its name) */
++static gboolean nm_up(void) {
++    if (!g_nm) return FALSE;
++    char *o = g_dbus_proxy_get_name_owner(g_nm);
++    gboolean up = o != NULL;
++    g_free(o);
++    return up;
++}
++
++static gboolean status_poll(gpointer u);
++
++/* A captive portal (hotel, train, café): NetworkManager's connectivity
++ * check sees its answer instead of the expected one. Open the browser
++ * once on the check URL, which the portal redirects to its sign-in page,
++ * as GNOME does. Needs a connectivity URI (Debian:
++ * network-manager-config-connectivity-debian). */
++#define NM_CONNECTIVITY_PORTAL 2
++static void nm_portal_check(void) {
++    static guint last;
++    guint c = nm_uint("Connectivity", 0);
++    if (c == NM_CONNECTIVITY_PORTAL && last != NM_CONNECTIVITY_PORTAL) {
++        GVariant *v = g_dbus_proxy_get_cached_property(g_nm, "ConnectivityCheckUri");
++        const char *uri = v ? g_variant_get_string(v, NULL) : "";
++        if (!*uri) uri = "http://network-test.debian.org/nm";
++        const char *argv[] = { "xdg-open", uri, NULL };
++        g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH
++                      | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
++                      NULL, NULL, NULL, NULL);
++        if (v) g_variant_unref(v);
++    }
++    last = c;
++}
++
++static void on_nm_changed(GDBusProxy *p, GVariant *ch, GStrv inv, gpointer u) {
++    (void)p; (void)ch; (void)inv; (void)u;
++    nm_portal_check();
++    status_poll(NULL);
++}
++
++static void on_nm_owner(GObject *o, GParamSpec *ps, gpointer u) {
++    (void)o; (void)ps; (void)u;
++    status_poll(NULL);
++}
++
++static void on_nm_proxy(GObject *o, GAsyncResult *r, gpointer u) {
++    (void)o; (void)u;
++    g_nm = g_dbus_proxy_new_for_bus_finish(r, NULL);
++    if (!g_nm) return;
++    g_signal_connect(g_nm, "g-properties-changed", G_CALLBACK(on_nm_changed), NULL);
++    g_signal_connect(g_nm, "notify::g-name-owner", G_CALLBACK(on_nm_owner), NULL);
++    status_poll(NULL);
++}
++
++static void nm_watch(void) {
++    g_dbus_proxy_new_for_bus(G_BUS_TYPE_SYSTEM, G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS,
++                             NULL, "org.freedesktop.NetworkManager",
++                             "/org/freedesktop/NetworkManager",
++                             "org.freedesktop.NetworkManager", NULL, on_nm_proxy, NULL);
++}
++
+ /* lowest-metric default route that is up */
+ static void net_read(StatusInfo *s) {
+     s->iface[0] = '\0';
+@@ -1983,6 +2068,11 @@
+     return found;
+ }
+ 
++/* a PulseAudio server: PulseAudio itself or PipeWire's (Debian 13) */
++static gboolean pa_running(void) {
++    return proc_running("pulseaudio") || proc_running("pipewire-pulse");
++}
++
+ /* same rule as trame: an adapter, not rfkill-blocked, bluetoothd running
+  * ('trame bluetooth power off' stops the daemon) */
+ static void bt_read(StatusInfo *s) {
+@@ -2122,7 +2212,7 @@
+     g_io_channel_unref(ch);
+     g_child_watch_add(g_pa_pid, on_pa_exit, NULL);
+     g_pa_ok = TRUE;
+-    DBG("sound: PulseAudio\n");
++    DBG("sound: PulseAudio server\n");
+ }
+ 
+ static void snd_read(StatusInfo *s) {
+@@ -2248,7 +2338,25 @@
+ 
+ /* --- icons, tooltip, actions --- */
+ 
++/* NetworkManager's word, when it runs and has something to add */
++static const char *nm_icon(const StatusInfo *s) {
++    if (!nm_up()) return NULL;
++    guint st = nm_uint("State", NM_UNKNOWN);
++    gboolean wifi = nm_bool("WirelessEnabled", TRUE) && nm_bool("WirelessHardwareEnabled", TRUE);
++    if (!nm_bool("NetworkingEnabled", TRUE) || st == NM_ASLEEP)
++        return "airplane-mode-symbolic";
++    if (st == NM_CONNECTING && !s->iface[0])
++        return wifi ? "network-wireless-acquiring-symbolic" : "network-wired-acquiring-symbolic";
++    if (!s->iface[0] && !wifi)
++        return "network-wireless-disabled-symbolic";
++    if (s->iface[0] && (st == NM_CONNECTED_LOCAL || st == NM_CONNECTED_SITE))
++        return s->wireless ? "network-wireless-no-route-symbolic" : "network-wired-no-route-symbolic";
++    return NULL;
++}
++
+ static const char *net_icon(const StatusInfo *s) {
++    const char *nm = nm_icon(s);
++    if (nm) return nm;
+     if (!s->iface[0]) return "network-offline-symbolic";
+     if (!s->wireless) return "network-wired-symbolic";
+     if (s->quality < 10) return "network-wireless-signal-none-symbolic";
+@@ -2374,7 +2482,7 @@
+     (void)u;
+     static int n;
+     /* PulseAudio started after the panel (autostart order) */
+-    if (!g_pa_pid && ++n % 5 == 0 && proc_running("pulseaudio")) pa_start();
++    if (!g_pa_pid && ++n % 5 == 0 && pa_running()) pa_start();
+     net_read(&g_st);
+     bat_read(&g_st);
+     bt_read(&g_st);
+@@ -2487,7 +2595,14 @@
+     if (!g_tip) tip_build();
+ 
+     set_icon_px(g_tip_net.icon, net_icon(s), 20);
+-    if (!s->iface[0])
++    const char *nmi = nm_icon(s);
++    if (nmi && !strcmp(nmi, "airplane-mode-symbolic"))
++        tip_set(&g_tip_net, TRUE, _("Airplane mode"), _("Networking is off"));
++    else if (nmi && strstr(nmi, "acquiring"))
++        tip_set(&g_tip_net, TRUE, _("Connecting…"), _("Joining a network"));
++    else if (!s->iface[0] && nmi && strstr(nmi, "disabled"))
++        tip_set(&g_tip_net, TRUE, _("Wi-Fi off"), _("No network connection"));
++    else if (!s->iface[0])
+         tip_set(&g_tip_net, TRUE, _("Offline"), _("No network connection"));
+     else {
+         char *ip = ipv4_of(s->iface), *sub;
+@@ -2595,8 +2710,13 @@
+ }
+ 
+ static void status_start(void) {
++    static gboolean nm_asked;
++    if (!nm_asked) {
++        nm_asked = TRUE;
++        nm_watch();
++    }
+     snd_open(NULL);
+-    if (proc_running("pulseaudio")) pa_start();
++    if (pa_running()) pa_start();
+     status_poll(NULL);
+     if (!g_status_id)
+         g_status_id = g_timeout_add_seconds(POLL_S, status_poll, NULL);
+--- a/ctrl/src/cocon-ctrl.c	2026-12-09 05:43:13.904098399 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-09 06:43:43.859984852 +0530
+@@ -605,6 +605,20 @@
+     return found;
+ }
+ 
++/* Debian and others without trame: BlueZ's bluetoothctl and the rfkill
++ * tool, as GNOME does it. Off is an rfkill soft block (the radio is
++ * really off, and the panel rule "not blocked" stays right); on lifts it
++ * and powers the adapter. /dev/rfkill is the seat user's (logind
++ * uaccess), so no root is needed. */
++static gboolean bt_bluez(void) {
++    char *a = g_find_program_in_path("bluetoothctl");
++    char *r = g_find_program_in_path("rfkill");
++    gboolean ok = a && r;
++    g_free(a);
++    g_free(r);
++    return ok;
++}
++
+ /* Any bluetooth rfkill entry hard- or soft-blocked? (kernel side only) */
+ static gboolean bt_rfkill_blocked(void) {
+     DIR *d = opendir("/sys/class/rfkill");
+@@ -660,7 +674,8 @@
+     if (!bt_trame()) {
+         if (!adapter)
+             return b; /* no driver: off, nothing to switch without trame */
+-        b.on = !bt_rfkill_blocked(); /* kernel side only, display-only */
++        b.on = !bt_rfkill_blocked(); /* kernel side only */
++        b.usable = bt_bluez();       /* else display-only */
+         return b;
+     }
+     b.usable = TRUE;
+@@ -683,6 +698,11 @@
+ }
+ 
+ static void bt_set(gboolean on) {
++    if (!bt_trame()) {
++        run_async(on ? "sh -c 'rfkill unblock bluetooth && sleep 1 && bluetoothctl power on'"
++                     : "rfkill block bluetooth");
++        return;
++    }
+     /* trame_require_root inside: root via the helper, like wifi_set */
+     char *cmd = g_strdup_printf("%s " CTRL_HELPER " bt %s", su_cmd(),
+         on ? "on" : "off");
+@@ -1849,6 +1869,7 @@
+ static char *g_net_pw_ssid;     /* the network asking for its password */
+ static gboolean g_net_scanning, g_net_connecting;
+ static gboolean g_net_searching;  /* the status line says "Searching…" */
++static gboolean g_net_hidden;     /* the hidden-network row is open */
+ 
+ static gboolean on_poll_once(gpointer u);
+ static void net_scan(void);
+@@ -1889,6 +1910,7 @@
+     DBG("nmcli connect '%s': %s\n", j->ssid, ok ? "ok" : err ? err : "?");
+     if (ok) {
+         g_clear_pointer(&g_net_pw_ssid, g_free);
++        g_net_hidden = FALSE;
+         net_status(NULL);
+     } else {
+         /* A failed new connection is not kept, nor a saved protected one
+@@ -1923,7 +1945,7 @@
+ /* Join `ssid`: a saved connection by name, else a new one (with the
+  * password when given). */
+ static void net_connect(const char *ssid, const char *pw, gboolean secure,
+-                        gboolean known) {
++                        gboolean known, gboolean hidden) {
+     if (g_net_connecting)
+         return;
+     GError *e = NULL;
+@@ -1932,7 +1954,34 @@
+         sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE
+             | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e,
+             "nmcli", "--wait", "30", "connection", "up", "id", ssid, NULL);
+-    else if (pw)
++    else if (hidden) {
++        /* A hidden network answers no broadcast scan, and nmcli's own
++           probe scan ("device wifi connect … hidden yes") is refused when
++           NetworkManager scanned a moment ago (the list just did). So the
++           connection is made first, marked hidden: NetworkManager probes
++           for the name while it activates it. The password, if any, goes
++           to `connection up --ask` on its standard input. */
++        const char *add[] = { "nmcli", "connection", "add", "type", "wifi",
++            "con-name", ssid, "ssid", ssid, "wifi.hidden", "yes",
++            "wifi-sec.key-mgmt", "wpa-psk", NULL };
++        if (!pw)
++            add[11] = NULL;      /* an open network */
++        char *out = run_capture(add);
++        if (!out) {
++            char *t = g_strdup_printf(_("Could not add “%s”"), ssid);
++            net_status(t);
++            g_free(t);
++            return;
++        }
++        g_free(out);
++        const char *up[] = { "nmcli", "--wait", "30", "--ask", "connection", "up",
++                             "id", ssid, NULL };
++        if (!pw)
++            memmove(&up[3], &up[4], sizeof up - 4 * sizeof *up);
++        sp = g_subprocess_newv(up, (pw ? G_SUBPROCESS_FLAGS_STDIN_PIPE : 0)
++            | G_SUBPROCESS_FLAGS_STDOUT_SILENCE
++            | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e);
++    } else if (pw)
+         sp = g_subprocess_new(G_SUBPROCESS_FLAGS_STDIN_PIPE
+             | G_SUBPROCESS_FLAGS_STDOUT_SILENCE
+             | G_SUBPROCESS_FLAGS_STDERR_PIPE, &e,
+@@ -1969,10 +2018,55 @@
+     const char *pw = gtk_entry_get_text(GTK_ENTRY(entry));
+     if (!g_net_pw_ssid || !*pw)
+         return;
+-    net_connect(g_net_pw_ssid, pw, TRUE, FALSE);
++    net_connect(g_net_pw_ssid, pw, TRUE, FALSE, FALSE);
+     gtk_entry_set_text(GTK_ENTRY(entry), "");
+ }
+ 
++/* ---- a hidden network: its name and (when protected) password ---- */
++static GtkWidget *g_net_hidden_btn;
++
++static void on_net_hidden_go(GtkWidget *w, gpointer box) {
++    (void)w;
++    GtkEntry *name = g_object_get_data(G_OBJECT(box), "ssid");
++    GtkEntry *pwe = g_object_get_data(G_OBJECT(box), "pw");
++    const char *ssid = gtk_entry_get_text(name), *pw = gtk_entry_get_text(pwe);
++    if (!*ssid)
++        return;
++    net_connect(ssid, *pw ? pw : NULL, *pw != 0, FALSE, TRUE);
++    gtk_entry_set_text(pwe, "");
++}
++
++static GtkWidget *net_hidden_row(void) {
++    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
++    gtk_widget_set_margin_start(box, 8);
++    gtk_widget_set_margin_top(box, 4);
++    GtkWidget *name = gtk_entry_new();
++    gtk_entry_set_placeholder_text(GTK_ENTRY(name), _("Network name"));
++    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(name), GTK_ENTRY_ICON_PRIMARY,
++        "network-wireless-symbolic");
++    gtk_box_pack_start(GTK_BOX(box), name, FALSE, FALSE, 0);
++    GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
++    GtkWidget *pw = gtk_entry_new();
++    gtk_entry_set_visibility(GTK_ENTRY(pw), FALSE);
++    gtk_entry_set_input_purpose(GTK_ENTRY(pw), GTK_INPUT_PURPOSE_PASSWORD);
++    gtk_entry_set_placeholder_text(GTK_ENTRY(pw), _("Password (if any)"));
++    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(pw), GTK_ENTRY_ICON_PRIMARY,
++        "network-wireless-encrypted-symbolic");
++    gtk_box_pack_start(GTK_BOX(h), pw, TRUE, TRUE, 0);
++    GtkWidget *go = gtk_button_new_with_label(_("Connect"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(go),
++        GTK_STYLE_CLASS_SUGGESTED_ACTION);
++    gtk_box_pack_start(GTK_BOX(h), go, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), h, FALSE, FALSE, 0);
++    g_object_set_data(G_OBJECT(box), "ssid", name);
++    g_object_set_data(G_OBJECT(box), "pw", pw);
++    g_object_set_data(G_OBJECT(box), "entry", name);
++    g_signal_connect(name, "activate", G_CALLBACK(on_net_hidden_go), box);
++    g_signal_connect(pw, "activate", G_CALLBACK(on_net_hidden_go), box);
++    g_signal_connect(go, "clicked", G_CALLBACK(on_net_hidden_go), box);
++    return box;
++}
++
+ static void net_render(void);
+ 
+ static void on_net_clicked(GtkButton *b, gpointer u) {
+@@ -1981,7 +2075,7 @@
+     if (!n || n->in_use || g_net_connecting)
+         return;
+     if (n->known || !n->secure) {
+-        net_connect(n->ssid, NULL, n->secure, n->known);
++        net_connect(n->ssid, NULL, n->secure, n->known, FALSE);
+         return;
+     }
+     gboolean same = g_net_pw_ssid && !strcmp(g_net_pw_ssid, n->ssid);
+@@ -2056,6 +2150,12 @@
+             focus = g_object_get_data(G_OBJECT(pw), "entry");
+         }
+     }
++    if (g_net_hidden) {
++        GtkWidget *hr = net_hidden_row();
++        gtk_box_pack_start(GTK_BOX(g_net_list), hr, FALSE, FALSE, 0);
++        if (!focus)
++            focus = g_object_get_data(G_OBJECT(hr), "entry");
++    }
+     gtk_widget_show_all(g_net_list);
+     if (focus)
+         gtk_widget_grab_focus(focus);
+@@ -2075,8 +2175,8 @@
+     char *out = NULL;
+     g_subprocess_communicate_utf8_finish(G_SUBPROCESS(src), res, &out, NULL, NULL);
+     g_net_scanning = FALSE;
+-    /* a password being typed: the rows stay as they are */
+-    if (g_net_pw_ssid) {
++    /* a password or a hidden network being typed: the rows stay */
++    if (g_net_pw_ssid || g_net_hidden) {
+         g_free(out);
+         return;
+     }
+@@ -2189,6 +2289,7 @@
+         return;
+     gtk_revealer_set_reveal_child(GTK_REVEALER(g_net_rev), FALSE);
+     g_clear_pointer(&g_net_pw_ssid, g_free);
++    g_net_hidden = FALSE;
+     net_render();
+ }
+ 
+@@ -2208,6 +2309,15 @@
+     ctrl_hide();
+ }
+ 
++static void on_net_hidden(GtkButton *b, gpointer u) {
++    (void)b;
++    (void)u;
++    g_net_hidden = !g_net_hidden;
++    g_clear_pointer(&g_net_pw_ssid, g_free);
++    net_status(NULL);
++    net_render();
++}
++
+ /* The revealer, packed under the Wi-Fi row by build_ui(). */
+ static GtkWidget *net_list_new(void) {
+     g_net_rev = gtk_revealer_new();
+@@ -2224,15 +2334,20 @@
+     gtk_widget_set_margin_start(g_net_status, 8);
+     gtk_widget_set_no_show_all(g_net_status, TRUE);
+     gtk_box_pack_start(GTK_BOX(box), g_net_status, FALSE, FALSE, 4);
++    GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++    g_net_hidden_btn = gtk_button_new_with_label(_("Hidden Network…"));
++    gtk_button_set_relief(GTK_BUTTON(g_net_hidden_btn), GTK_RELIEF_NONE);
++    g_signal_connect(g_net_hidden_btn, "clicked", G_CALLBACK(on_net_hidden), NULL);
++    gtk_box_pack_start(GTK_BOX(foot), g_net_hidden_btn, FALSE, FALSE, 0);
+     char *ed = g_find_program_in_path("nm-connection-editor");
+     if (ed) {
+         GtkWidget *s = gtk_button_new_with_label(_("Network Settings…"));
+         gtk_button_set_relief(GTK_BUTTON(s), GTK_RELIEF_NONE);
+-        gtk_widget_set_halign(s, GTK_ALIGN_END);
+         g_signal_connect(s, "clicked", G_CALLBACK(on_net_settings), NULL);
+-        gtk_box_pack_start(GTK_BOX(box), s, FALSE, FALSE, 0);
++        gtk_box_pack_end(GTK_BOX(foot), s, FALSE, FALSE, 0);
+         g_free(ed);
+     }
++    gtk_box_pack_start(GTK_BOX(box), foot, FALSE, FALSE, 0);
+     gtk_container_add(GTK_CONTAINER(g_net_rev), box);
+     return g_net_rev;
+ }
+@@ -2742,7 +2857,15 @@
+ static void on_bt_devices_clicked(GtkButton *b, gpointer u) {
+     (void)b;
+     (void)u;
+-    /* Pairing UI: trame-gui on its Bluetooth page, as root (pair and
++    /* Pairing UI: Blueman's manager when it is there (Debian) */
++    char *bm = g_find_program_in_path("blueman-manager");
++    if (bm) {
++        g_free(bm);
++        run_async("blueman-manager");
++        ctrl_hide();
++        return;
++    }
++    /* else trame-gui on its Bluetooth page, as root (pair and
+      * connect need it), same launcher as the helper */
+     char *p = g_find_program_in_path("trame-gui");
+     if (!p) {
+--- a/dm/src/cocon-dm.c	2026-12-09 05:43:13.908098399 +0530
++++ b/dm/src/cocon-dm.c	2026-12-09 05:44:10.480096629 +0530
+@@ -265,6 +265,42 @@
+     g_object_unref(big);    /* the sub-pixbuf keeps the pixels */
+ }
+ 
++/* the primary monitor (or the first one); 1024x768 when GDK knows none */
++static GdkRectangle greeter_geometry(void) {
++    GdkDisplay *dpy = gdk_display_get_default();
++    GdkMonitor *mon = gdk_display_get_primary_monitor(dpy);
++    if (!mon)
++        mon = gdk_display_get_monitor(dpy, 0);
++    GdkRectangle geo = { 0, 0, 1024, 768 };
++    if (mon)
++        gdk_monitor_get_geometry(mon, &geo);
++    return geo;
++}
++
++/* xrandr changed the screen (monitor plugged in, mode set): cover the
++   new primary monitor and scale the background again */
++static void greeter_refit(GtkWidget *win) {
++    GdkRectangle geo = greeter_geometry();
++    if (g_bg) {
++        g_object_unref(g_bg);
++        g_bg = NULL;
++    }
++    greeter_bg_load(geo.width, geo.height);
++    gtk_window_move(GTK_WINDOW(win), geo.x, geo.y);
++    gtk_window_resize(GTK_WINDOW(win), geo.width, geo.height);
++    gtk_widget_queue_draw(win);
++}
++
++static void greeter_screen_changed(GdkScreen *s, gpointer win) {
++    (void)s;
++    greeter_refit(win);
++}
++
++static void greeter_monitors_changed(GdkDisplay *d, GdkMonitor *m, gpointer win) {
++    (void)d; (void)m;
++    greeter_refit(win);
++}
++
+ static gboolean greeter_bg_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
+     (void)u;
+     if (g_bg) {
+@@ -548,13 +584,7 @@
+     sessions_load();
+ 
+     /* no window manager here: cover the primary monitor by hand */
+-    GdkDisplay *dpy = gdk_display_get_default();
+-    GdkMonitor *mon = gdk_display_get_primary_monitor(dpy);
+-    if (!mon)
+-        mon = gdk_display_get_monitor(dpy, 0);
+-    GdkRectangle geo = { 0, 0, 1024, 768 };
+-    if (mon)
+-        gdk_monitor_get_geometry(mon, &geo);
++    GdkRectangle geo = greeter_geometry();
+     greeter_conf();
+     greeter_bg_load(geo.width, geo.height);
+     g.win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+@@ -567,6 +597,12 @@
+     gtk_window_set_default_size(GTK_WINDOW(g.win), geo.width, geo.height);
+     g_signal_connect(g.win, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+     g_signal_connect(g.win, "key-press-event", G_CALLBACK(key_press), &g);
++    g_signal_connect(gdk_screen_get_default(), "size-changed",
++                     G_CALLBACK(greeter_screen_changed), g.win);
++    g_signal_connect(gdk_display_get_default(), "monitor-added",
++                     G_CALLBACK(greeter_monitors_changed), g.win);
++    g_signal_connect(gdk_display_get_default(), "monitor-removed",
++                     G_CALLBACK(greeter_monitors_changed), g.win);
+ 
+     GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+     gtk_container_add(GTK_CONTAINER(g.win), root);
+@@ -670,7 +706,7 @@
+     gtk_widget_show_all(g.win);
+     /* the X root shows the X-shaped cursor without a window manager */
+     gdk_window_set_cursor(gdk_get_default_root_window(),
+-        gdk_cursor_new_for_display(dpy, GDK_LEFT_PTR));
++        gdk_cursor_new_for_display(gdk_display_get_default(), GDK_LEFT_PTR));
+     gtk_window_present(GTK_WINDOW(g.win));
+     gtk_widget_grab_focus(*gtk_entry_get_text(GTK_ENTRY(ue)) ? g.pass : ue);
+     gtk_editable_set_position(GTK_EDITABLE(ue), -1);
