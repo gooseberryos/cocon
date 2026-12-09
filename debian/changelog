@@ -1,3 +1,11 @@
+cocon (0~hg20261205.r232-21) unstable; urgency=medium
+
+  * Patch 0029: GNOME look for the quick settings of cocon-ctrl (dark,
+    standard symbolic icons, rounded buttons, accent switches); the
+    overview of an empty desktop shows the dimmed wallpaper.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Wed, 09 Dec 2026 15:30:00 +0530
+
 cocon (0~hg20261205.r232-20) unstable; urgency=medium
 
   * Patch 0028: the dash (overview and application grid) covers the work

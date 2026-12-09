@@ -1,0 +1,207 @@
+Description: GNOME look for the quick settings; wallpaper in the empty overview
+ - cocon-ctrl: the quick settings keep their layout and take GNOME's
+   look: always dark like the top bar, white text, standard symbolic
+   icons on round tiles, flat rounded buttons, white sliders and the
+   theme accent for switches that are on.
+ - cocon-dash: when no desktop window can be pictured (no cocon-files
+   desktop, or not mapped yet), the overview loads the wallpaper from its
+   file (files.conf, else the flavor's dark wallpaper), so the overview of
+   an empty desktop shows the dimmed wallpaper too, not a flat colour.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-09
+---
+--- a/ctrl/src/cocon-ctrl.c	2026-12-09 14:27:30.007114436 +0530
++++ b/ctrl/src/cocon-ctrl.c	2026-12-09 14:29:08.067111368 +0530
+@@ -2409,12 +2409,28 @@
+     g_syncing = FALSE;
+ }
+ 
+-/* Row icons are cocon-icons tiles: same 64x64 frame for all, so a
+- * plain icon at the row size lines them up. */
+-#define ROW_ICON_BOX 32
++/* GNOME look: the row icons are the standard symbolic ones, drawn in
++ * the text colour on a round tile (CSS class rowicon) */
++static const char *row_icon_symbolic(const char *name) {
++    static const struct { const char *from, *to; } map[] = {
++        { "cocon-wifi", "network-wireless-symbolic" },
++        { "cocon-bluetooth", "bluetooth-active-symbolic" },
++        { "cocon-dark", "weather-clear-night-symbolic" },
++        { "cocon-light", "weather-clear-symbolic" },
++        { "cocon-sound", "audio-volume-high-symbolic" },
++        { "cocon-sound-muted", "audio-volume-muted-symbolic" },
++        { "cocon-brightness", "display-brightness-symbolic" },
++    };
++    for (unsigned i = 0; i < G_N_ELEMENTS(map); i++)
++        if (!strcmp(name, map[i].from))
++            return map[i].to;
++    return name;
++}
++
+ static void row_icon_set(GtkImage *img, const char *name) {
+-    gtk_image_set_from_icon_name(img, name, GTK_ICON_SIZE_DND);
+-    gtk_image_set_pixel_size(img, ROW_ICON_BOX);
++    gtk_image_set_from_icon_name(img, row_icon_symbolic(name), GTK_ICON_SIZE_BUTTON);
++    gtk_image_set_pixel_size(img, 18);
++    gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(img)), "rowicon");
+ }
+ 
+ /* Sound row icon (the mixer button), set only when the state changes. */
+@@ -3037,29 +3053,53 @@
+ 
+     GtkCssProvider *css = gtk_css_provider_new();
+     gtk_css_provider_load_from_data(css,
+-        /* Theme colors (SliTaz-Dark / SliTaz-Light define them): the
+-         * panel follows the dark mode switch live, like its buttons. */
+-        "#cocon-ctrl { background: @bg_color; }"
+-        "#cocon-ctrl .title { color: @fg_color; font-size: 14px; }"
+-        "#cocon-ctrl .sub { color: @insensitive_fg_color; font-size: 11px; }"
+-        "#cocon-ctrl separator { background: alpha(@fg_color, 0.10); }"
+-        "#cocon-ctrl .stat { background: alpha(@fg_color, 0.06); border-radius: 10px; }"
+-        "#cocon-ctrl .statname { color: @insensitive_fg_color; font-size: 11px; }"
+-        "#cocon-ctrl .statval { color: @fg_color; font-size: 13px; }"
+-        "#cocon-ctrl button.sess { padding: 8px; }"
+-        "#cocon-ctrl button.rowbtn { padding: 0; border-width: 0; min-width: 0; min-height: 0; }"
+-        "#cocon-ctrl button.power { color: @error_color; }"
+-        "#cocon-ctrl .netlist { background: alpha(@fg_color, 0.05); border-radius: 10px; padding: 4px; }"
+-        "#cocon-ctrl button.netrow { padding: 6px 8px; border-radius: 8px; }"
+-        "#cocon-ctrl button.netrow label { color: @fg_color; }"
++        /* GNOME's quick settings look: always dark like the top bar,
++         * white text and symbolic icons, flat rounded buttons, the theme
++         * accent for switches that are on */
++        "#cocon-ctrl { background: #222226; color: #ffffff; }"
++        "#cocon-ctrl label { color: #ffffff; }"
++        "#cocon-ctrl .title { color: #ffffff; font-size: 14px; font-weight: bold; }"
++        "#cocon-ctrl .sub { color: alpha(#ffffff, 0.65); font-size: 11px; }"
++        "#cocon-ctrl separator { background: alpha(#ffffff, 0.10); }"
++        "#cocon-ctrl image.rowicon { min-width: 36px; min-height: 36px; border-radius: 18px;"
++        " background: alpha(#ffffff, 0.10); color: #ffffff; }"
++        "#cocon-ctrl button { background: alpha(#ffffff, 0.10); color: #ffffff;"
++        " border: none; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none;"
++        " border-radius: 999px; }"
++        "#cocon-ctrl button:hover { background: alpha(#ffffff, 0.17); }"
++        "#cocon-ctrl button:active { background: alpha(#ffffff, 0.24); }"
++        "#cocon-ctrl button:disabled, #cocon-ctrl button:disabled label { color: alpha(#ffffff, 0.4); }"
++        "#cocon-ctrl button image { color: #ffffff; }"
++        "#cocon-ctrl .stat { background: alpha(#ffffff, 0.07); border: none; border-radius: 14px; }"
++        "#cocon-ctrl .statname { color: alpha(#ffffff, 0.65); font-size: 11px; }"
++        "#cocon-ctrl .statval { color: #ffffff; font-size: 13px; }"
++        "#cocon-ctrl button.sess { padding: 8px 12px; }"
++        "#cocon-ctrl button.rowbtn { padding: 0; border-width: 0; min-width: 0; min-height: 0;"
++        " background: none; }"
++        "#cocon-ctrl button.power, #cocon-ctrl button.power label { color: #ff938c; }"
++        "#cocon-ctrl .netlist { background: alpha(#ffffff, 0.06); border-radius: 14px; padding: 4px; }"
++        "#cocon-ctrl button.netrow { padding: 6px 8px; border-radius: 10px; background: none; }"
++        "#cocon-ctrl button.netrow:hover { background: alpha(#ffffff, 0.10); }"
++        "#cocon-ctrl button.netrow label { color: #ffffff; }"
++        "#cocon-ctrl entry { background: alpha(#ffffff, 0.10); color: #ffffff; border: none;"
++        " box-shadow: none; border-radius: 8px; }"
++        "#cocon-ctrl scale trough { min-height: 6px; border-radius: 3px; border: none;"
++        " background: alpha(#ffffff, 0.15); }"
++        "#cocon-ctrl scale highlight { border-radius: 3px; border: none; background: #ffffff; }"
++        "#cocon-ctrl scale slider { min-width: 18px; min-height: 18px; margin: -7px;"
++        " border-radius: 9px; border: none; background: #ffffff;"
++        " box-shadow: 0 1px 2px alpha(black, 0.4); }"
++        "#cocon-ctrl switch { background: alpha(#ffffff, 0.15); }"
++        "#cocon-ctrl switch:checked { background: @theme_selected_bg_color; }"
++        "#cocon-ctrl switch slider { background: #ffffff; box-shadow: 0 1px 2px alpha(black, 0.3); }"
+         /* ALSA control selector: flat, reads like the value next to it */
+         "#cocon-ctrl combobox.ctlsel button { background: none; border: none; "
+         "box-shadow: none; padding: 0 2px; min-height: 0; "
+-        "color: @insensitive_fg_color; font-size: 11px; }"
+-        "#cocon-ctrl combobox.ctlsel arrow { color: @insensitive_fg_color; "
++        "color: alpha(#ffffff, 0.65); font-size: 11px; }"
++        "#cocon-ctrl combobox.ctlsel arrow { color: alpha(#ffffff, 0.65); "
+         "min-width: 12px; min-height: 12px; }"
+         "#cocon-ctrl combobox.ctlsel button:hover, "
+-        "#cocon-ctrl combobox.ctlsel button:hover arrow { color: @fg_color; }"
++        "#cocon-ctrl combobox.ctlsel button:hover arrow { color: #ffffff; }"
+         /* Switches: stock theme slider (16px in a 20px trough) leaves an
+          * uneven orange sliver at the knob end when ON. A full-bleed
+          * slider + 1px margin gives a deliberate uniform ring instead. */
+@@ -3186,8 +3226,7 @@
+     if (prefs) {
+         /* its own icon, like the app buttons beside it */
+         GtkWidget *g = gtk_button_new_from_icon_name(
+-            gtk_icon_theme_has_icon(gtk_icon_theme_get_default(), "cocon-prefs")
+-            ? "cocon-prefs" : "emblem-system-symbolic", GTK_ICON_SIZE_BUTTON);
++            "preferences-system-symbolic", GTK_ICON_SIZE_BUTTON);
+         gtk_widget_set_tooltip_text(g, _("Desktop Preferences"));
+         gtk_style_context_add_class(gtk_widget_get_style_context(g), "sess");
+         g_signal_connect(g, "clicked", G_CALLBACK(on_prefs_clicked), NULL);
+@@ -3215,8 +3254,7 @@
+     char *lock = g_find_program_in_path("cocon-lock");
+     if (lock) {
+         GtkWidget *l = gtk_button_new_from_icon_name(
+-            gtk_icon_theme_has_icon(gtk_icon_theme_get_default(), "cocon-lock")
+-            ? "cocon-lock" : "system-lock-screen-symbolic", GTK_ICON_SIZE_BUTTON);
++            "system-lock-screen-symbolic", GTK_ICON_SIZE_BUTTON);
+         gtk_widget_set_tooltip_text(l, _("Lock Screen"));
+         gtk_style_context_add_class(gtk_widget_get_style_context(l), "sess");
+         g_signal_connect(l, "clicked", G_CALLBACK(on_lock_clicked), NULL);
+@@ -3232,9 +3270,9 @@
+         const char *action;
+         gboolean danger;
+     } buttons[] = {
+-        { N_("Log Out"), "system-log-out", "exit", FALSE },
+-        { N_("Restart"), "system-reboot", "reboot", FALSE },
+-        { N_("Shut Down"), "system-shutdown", "halt", TRUE },
++        { N_("Log Out"), "system-log-out-symbolic", "exit", FALSE },
++        { N_("Restart"), "system-reboot-symbolic", "reboot", FALSE },
++        { N_("Shut Down"), "system-shutdown-symbolic", "halt", TRUE },
+     };
+     for (unsigned i = 0; i < 3; i++) {
+         GtkWidget *b = gtk_button_new_with_label(_(buttons[i].label));
+--- a/dash/src/cocon-dash.c	2026-12-09 14:27:30.007114436 +0530
++++ b/dash/src/cocon-dash.c	2026-12-09 14:18:34.879131175 +0530
+@@ -765,6 +765,41 @@
+     return pb;
+ }
+ 
++/* The wallpaper from its file, scaled to fill the monitor (centered
++ * crop), when there is no desktop window to take its picture from (no
++ * cocon-files desktop, or it is not mapped yet): the overview then still
++ * shows the dimmed wallpaper instead of a flat dark background. The
++ * user's choice (files.conf [desktop] wallpaper), else the flavor's dark
++ * wallpaper (the overview is always dark). */
++static GdkPixbuf *wallpaper_from_file(int w, int h) {
++    char *path = NULL;
++    GKeyFile *kf = g_key_file_new();
++    char *cfg = g_build_filename(g_get_user_config_dir(), "cocon", "files.conf", NULL);
++    if (g_key_file_load_from_file(kf, cfg, G_KEY_FILE_NONE, NULL))
++        path = g_key_file_get_string(kf, "desktop", "wallpaper", NULL);
++    g_free(cfg);
++    if ((!path || !*path) && g_key_file_load_from_file(kf, "/etc/xdg/cocon/theme.conf",
++            G_KEY_FILE_NONE, NULL)) {
++        g_free(path);
++        path = g_key_file_get_string(kf, "theme", "wallpaper-dark", NULL);
++    }
++    g_key_file_free(kf);
++    GdkPixbuf *out = NULL;
++    if (path && *g_strstrip(path) && w > 0 && h > 0) {
++        GdkPixbuf *src = gdk_pixbuf_new_from_file(path, NULL);
++        if (src) {
++            int sw = gdk_pixbuf_get_width(src), sh = gdk_pixbuf_get_height(src);
++            double sc = MAX((double)w / sw, (double)h / sh);
++            out = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, w, h);
++            gdk_pixbuf_scale(src, out, 0, 0, w, h,
++                (w - sw * sc) / 2, (h - sh * sc) / 2, sc, sc, GDK_INTERP_BILINEAR);
++            g_object_unref(src);
++        }
++    }
++    g_free(path);
++    return out;
++}
++
+ /* the desktop strip: a preview per desktop, the current one ringed */
+ static void overview_desks(long cur, long count, long *list, unsigned long n, Window self) {
+     GList *kids = gtk_container_get_children(GTK_CONTAINER(g_desks));
+@@ -776,6 +811,8 @@
+     for (unsigned long i = 0; i < n && !g_ov_wall; i++)
+         if (prop_has_atom((Window)list[i], "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP"))
+             g_ov_wall = window_snapshot_size((Window)list[i], m.width, m.height);
++    if (!g_ov_wall)
++        g_ov_wall = wallpaper_from_file(m.width, m.height);
+     GdkPixbuf *wall = g_ov_wall;
+     for (long i = 0; i < count; i++) {
+         GdkPixbuf *pb = desk_preview(i, cur, list, n, self, wall);
