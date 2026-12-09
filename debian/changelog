@@ -1,3 +1,12 @@
+cocon (0~hg20261205.r232-20) unstable; urgency=medium
+
+  * Patch 0028: the dash (overview and application grid) covers the work
+    area instead of the whole monitor, so the top panel and the dock stay
+    visible while it is open. When no application matches, it offers to
+    search the web for the typed text (DuckDuckGo in the default browser).
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Wed, 09 Dec 2026 13:30:00 +0530
+
 cocon (0~hg20261205.r232-19) unstable; urgency=medium
 
   * Patch 0027: cocon-panel follows NetworkManager for the network icon

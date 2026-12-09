@@ -1,0 +1,226 @@
+Description: Dash: keep the top panel and dock visible, search the web
+ - The overview and the application grid cover the monitor's work area
+   instead of going fullscreen, so the top panel and the dock (their
+   struts) stay visible and usable while the dash is open, as in GNOME.
+   The dimmed wallpaper is drawn at its place on the monitor.
+ - When no application matches the search, a "Search the web for ..."
+   button opens DuckDuckGo with the typed text in the default browser;
+   Enter does the same. The text is URI-escaped into the query.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-09
+---
+--- a/dash/src/cocon-dash.c	2026-12-09 05:43:13.908098399 +0530
++++ b/dash/src/cocon-dash.c	2026-12-09 13:15:43.099249158 +0530
+@@ -59,6 +59,8 @@
+ static GtkWidget *g_pkg_search = NULL; /* "Search in packages" (empty grid) */
+ static GtkWidget *g_pkg_label = NULL;  /* its label */
+ static GAppInfo *g_pkg_info = NULL;  /* spk-gui.desktop, NULL = not installed */
++static GtkWidget *g_web_search = NULL; /* "Search the web" (empty grid) */
++static GtkWidget *g_web_label = NULL;  /* its label */
+ static GPtrArray *g_apps;            /* CoconApp* */
+ static gboolean g_apps_dirty = FALSE; /* installed apps changed, reload on show */
+ static char *g_cat = NULL;           /* active category, NULL = All */
+@@ -638,13 +640,28 @@
+     else { g->x = g->y = 0; g->width = 1280; g->height = 800; }
+ }
+ 
++/* the part of that monitor left free by the panel and the dock (their
++ * struts): the dash covers only this, so both stay visible and usable */
++static void monitor_area(GdkRectangle *g) {
++    GdkDisplay *dpy = gdk_display_get_default();
++    GdkSeat *seat = gdk_display_get_default_seat(dpy);
++    int x = 0, y = 0;
++    if (seat)
++        gdk_device_get_position(gdk_seat_get_pointer(seat), NULL, &x, &y);
++    GdkMonitor *mon = gdk_display_get_monitor_at_point(dpy, x, y);
++    if (mon) gdk_monitor_get_workarea(mon, g);
++    else monitor_geom(g);
++    if (g->width < 320 || g->height < 240) monitor_geom(g);
++}
++
+ /* thumbnail size for n windows: the column count that gives the biggest
+  * thumbnails in the area under the search bar and the desktop strip */
+ static void overview_layout(int n) {
+-    GdkRectangle m;
++    GdkRectangle m, a;
+     monitor_geom(&m);
++    monitor_area(&a);
+     const int gap = 32, label = 28, pad = 16;
+-    int aw = m.width - 2 * 64, ah = m.height - 260;
++    int aw = a.width - 2 * 64, ah = a.height - 260;
+     if (n < 1) n = 1;
+     int bw = 0, bh = 0;
+     for (int cols = 1; cols <= n; cols++) {
+@@ -658,7 +675,7 @@
+     }
+     if (!bw) { bw = 240; bh = 150; }
+     /* one or two windows should not take the whole screen */
+-    int maxw = m.width * 45 / 100;
++    int maxw = a.width * 45 / 100;
+     if (bw > maxw) { bh = bh * maxw / bw; bw = maxw; }
+     g_thumb_w = bw;
+     g_thumb_h = bh;
+@@ -871,9 +888,13 @@
+  * is shown, so its first layout is the fullscreen one. Otherwise GTK lays
+  * the grid out at the last or default size (800x600: fewer columns),
+  * paints it, and the tiles jump once Openbox has made it fullscreen. */
++static GdkRectangle g_mon_rect, g_area_rect; /* monitor, and the dash on it */
++
+ static void size_to_monitor(void) {
+     GdkRectangle g;
+-    monitor_geom(&g);
++    monitor_geom(&g_mon_rect);
++    monitor_area(&g);
++    g_area_rect = g;
+     gtk_window_move(GTK_WINDOW(g_win), g.x, g.y);
+     gtk_window_resize(GTK_WINDOW(g_win), g.width, g.height);
+ }
+@@ -883,8 +904,9 @@
+     if (g_apps_dirty) { reload_apps(); refilter(); }
+     if (g_search) gtk_entry_set_text(GTK_ENTRY(g_search), "");
+     if (!gtk_widget_is_visible(g_win)) {
++        /* the work area, not fullscreen: the top panel and the dock stay
++         * visible and usable while the dash is open (like GNOME) */
+         size_to_monitor();
+-        gtk_window_fullscreen(GTK_WINDOW(g_win));
+         /* show allocates at the monitor size: set the columns now, before
+          * the first frame is drawn (not inside size-allocate, see
+          * sync_cols) */
+@@ -1019,6 +1041,23 @@
+     return g_strstrip(g_strdup(q));
+ }
+ 
++/* Search the typed text on the web (DuckDuckGo) in the default browser.
++ * The text is escaped into the query, so nothing typed reaches a command
++ * line. */
++static void search_web(const char *term) {
++    char *q = g_uri_escape_string(term, NULL, FALSE);
++    char *uri = g_strconcat("https://duckduckgo.com/?q=", q, NULL);
++    GError *err = NULL;
++    if (!g_app_info_launch_default_for_uri(uri, NULL, &err)) {
++        launch_error(_("Web browser"), err);
++        g_clear_error(&err);
++    } else {
++        dash_hide();
++    }
++    g_free(uri);
++    g_free(q);
++}
++
+ static void search_packages(const char *term) {
+     GError *err = NULL;
+     char *argv[] = { "spk-gui", (char *)term, NULL };
+@@ -1217,6 +1256,19 @@
+         }
+         g_free(t);
+     }
++    if (g_web_search) {
++        const char *q = g_search ? gtk_entry_get_text(GTK_ENTRY(g_search)) : "";
++        char *t = g_strstrip(g_strdup(q));
++        if (!visible && t[0]) {
++            char *l = g_strdup_printf(_("Search the web for “%s”"), t);
++            gtk_label_set_text(GTK_LABEL(g_web_label), l);
++            g_free(l);
++            gtk_widget_show(g_web_search);
++        } else {
++            gtk_widget_hide(g_web_search);
++        }
++        g_free(t);
++    }
+ }
+ 
+ static void on_search_changed(GtkSearchEntry *e, gpointer u) {
+@@ -1234,15 +1286,25 @@
+     g_free(t);
+ }
+ 
++static void on_web_search_clicked(GtkButton *b, gpointer u) {
++    (void)b; (void)u;
++    const char *q = g_search ? gtk_entry_get_text(GTK_ENTRY(g_search)) : "";
++    char *t = g_strstrip(g_strdup(q));
++    if (t[0]) search_web(t);
++    g_free(t);
++}
++
+ /* Enter: launch the 1st matching app (like GNOME),
+- * or search the packages when no app matches. */
++ * or search the web when no app matches. */
+ static void on_search_activate(GtkEntry *e, gpointer u) {
+     (void)e; (void)u;
+     for (guint i = 0; i < g_apps->len; i++) {
+         CoconApp *a = g_apps->pdata[i];
+         if (app_matches(a)) { launch_app(a); return; }
+     }
+-    if (g_pkg_search && gtk_widget_get_visible(g_pkg_search))
++    if (g_web_search && gtk_widget_get_visible(g_web_search))
++        on_web_search_clicked(NULL, NULL);
++    else if (g_pkg_search && gtk_widget_get_visible(g_pkg_search))
+         on_pkg_search_clicked(NULL, NULL);
+ }
+ 
+@@ -1636,9 +1698,14 @@
+         return FALSE;
+     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
+     if (g_ov_wall) {
++        /* the wallpaper as on the monitor: the dash covers only the work
++         * area, so shift it by the panel and dock sizes */
++        int mw = g_mon_rect.width > 0 ? g_mon_rect.width : ww;
++        int mh = g_mon_rect.height > 0 ? g_mon_rect.height : wh;
+         cairo_save(cr);
+-        cairo_scale(cr, (double)ww / gdk_pixbuf_get_width(g_ov_wall),
+-                        (double)wh / gdk_pixbuf_get_height(g_ov_wall));
++        cairo_translate(cr, g_mon_rect.x - g_area_rect.x, g_mon_rect.y - g_area_rect.y);
++        cairo_scale(cr, (double)mw / gdk_pixbuf_get_width(g_ov_wall),
++                        (double)mh / gdk_pixbuf_get_height(g_ov_wall));
+         gdk_cairo_set_source_pixbuf(cr, g_ov_wall, 0, 0);
+         cairo_paint(cr);
+         cairo_restore(cr);
+@@ -1659,12 +1726,12 @@
+     gtk_window_set_skip_pager_hint(GTK_WINDOW(g_win), TRUE);
+     gtk_window_set_keep_above(GTK_WINDOW(g_win), TRUE);
+     gtk_window_stick(GTK_WINDOW(g_win));
+-    /* Fullscreen overlay: NORMAL (Openbox honors fullscreen on it,
++    /* Overlay on the work area: NORMAL (Openbox places it where asked,
+      * unlike SPLASHSCREEN which it treats as a centered floating window),
+-     * undecorated, off taskbar, always on top, sticky. */
++     * undecorated, off taskbar, always on top, sticky. Not fullscreen: the
++     * top panel and the dock stay visible around it. */
+     gtk_window_set_type_hint(GTK_WINDOW(g_win), GDK_WINDOW_TYPE_HINT_NORMAL);
+     gtk_window_set_default_size(GTK_WINDOW(g_win), 800, 600);
+-    gtk_window_fullscreen(GTK_WINDOW(g_win));
+     g_signal_connect(g_win, "draw", G_CALLBACK(on_win_draw), NULL);
+ 
+     /* GNOME-overview style, lightweight (embedded CSS); the colors are in
+@@ -1848,6 +1915,31 @@
+             G_CALLBACK(on_pkg_search_clicked), NULL);
+         gtk_box_pack_start(GTK_BOX(gridbox), g_pkg_search, FALSE, FALSE, 0);
+     }
++    /* empty result: "Search the web for ..." (hidden until refilter) */
++    {
++        g_web_search = gtk_button_new();
++        gtk_widget_set_name(g_web_search, "web-search");
++        gtk_button_set_relief(GTK_BUTTON(g_web_search), GTK_RELIEF_NONE);
++        GtkWidget *wb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
++        gtk_box_pack_start(GTK_BOX(wb),
++            gtk_image_new_from_icon_name("web-browser", GTK_ICON_SIZE_DND),
++            FALSE, FALSE, 0);
++        g_web_label = gtk_label_new(NULL);
++        gtk_label_set_ellipsize(GTK_LABEL(g_web_label), PANGO_ELLIPSIZE_MIDDLE);
++        gtk_label_set_max_width_chars(GTK_LABEL(g_web_label), 50);
++        gtk_box_pack_start(GTK_BOX(wb), g_web_label, FALSE, FALSE, 0);
++        gtk_container_add(GTK_CONTAINER(g_web_search), wb);
++        gtk_widget_show_all(wb);
++        gtk_widget_set_focus_on_click(g_web_search, FALSE);
++        gtk_widget_set_halign(g_web_search, GTK_ALIGN_CENTER);
++        gtk_widget_set_margin_top(g_web_search, g_pkg_search ? 8 : 48);
++        gtk_style_context_add_class(
++            gtk_widget_get_style_context(g_web_search), "pkg-search");
++        gtk_widget_set_no_show_all(g_web_search, TRUE);
++        g_signal_connect(g_web_search, "clicked",
++            G_CALLBACK(on_web_search_clicked), NULL);
++        gtk_box_pack_start(GTK_BOX(gridbox), g_web_search, FALSE, FALSE, 0);
++    }
+ 
+     make_tiles();
+ 
