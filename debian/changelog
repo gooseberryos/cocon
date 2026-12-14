@@ -1,3 +1,16 @@
+cocon (0~hg20261205.r232-23) unstable; urgency=medium
+
+  * Patch 0032: the desktop dots inside one Activities button, as GNOME's
+    (a click opens the overview, where desktops are switched); a click on
+    the battery icon opens the quick settings again; one power button in
+    the quick settings opens a new power dialog (Lock, Log Out, Suspend,
+    Restart, Shut Down; acts at once); Shut Down and Restart work on
+    Debian (systemctl: poweroff is not in a user's PATH); brightness
+    through logind when the backlight file is root's; System Monitor
+    cards in the theme's colours.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 14 Dec 2026 09:00:00 +0530
+
 cocon (0~hg20261205.r232-22) unstable; urgency=medium
 
   * Patch 0030: the app grid on the dimmed wallpaper like the overview;

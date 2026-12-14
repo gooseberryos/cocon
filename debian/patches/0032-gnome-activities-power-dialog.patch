@@ -1,0 +1,614 @@
+Description: Activities button with the desktop dots, power dialog, fixes
+ GNOME's look and a few fixes found on real hardware:
+ .
+  * panel: the desktop dots sit inside one Activities button, as GNOME's
+    activities indicator; a click anywhere on it opens the overview,
+    where the desktops are switched (scrolling over it still switches).
+    The separate app grid button is gone (the dock has one).
+  * panel: a click on the battery icon (or on the clock's notification
+    dot) did nothing: the drawing areas had X windows of their own,
+    which took the clicks meant for the button around them.
+  * cocon-ctrl: one power button in the quick settings instead of Log
+    Out / Restart / Shut Down and the lock square; it opens the power
+    dialog of cocon-logout.
+  * cocon-ctrl: brightness through logind (SetBrightness on the session)
+    when the sysfs file is not writable: Debian ships no udev rule for
+    group video, so the slider did nothing on real laptops.
+  * cocon-logout: a power dialog in the look of the quick settings: a
+    dark card on the dimmed desktop with round tiles (Lock, Log Out,
+    Suspend, Restart, Shut Down), as the "Turn off computer" box of
+    Windows XP; a click acts at once, no second confirmation. Escape or
+    a click outside cancels.
+  * cocon-logout: Shut Down and Restart did nothing on Debian: reboot and
+    poweroff live in /usr/sbin, outside a user's PATH. systemctl first
+    (logind and polkit let the active session do it), then the SliTaz
+    commands. Suspend through logind too when it allows it.
+  * cocon-mon: the cards used @fg_color, which only Adwaita defines:
+    with other themes the titles were white on grey and the borders
+    black or white. The theme_* colours every GTK 3 theme has instead.
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -619,29 +619,23 @@
+                          || t->desktop == 0xFFFFFFFF);
+ }
+ 
+-static void on_desk_clicked(GtkButton *b, gpointer u) {
+-    (void)b;
+-    desk_switch(GPOINTER_TO_UINT(u));
+-}
+-
++/* Activities indicator, as GNOME's: one dot per desktop inside the
++ * Activities button, the current one a wider pill. The dots are not
++ * buttons: a click anywhere on the button opens the overview, where the
++ * desktops are switched (scrolling over it switches too). */
+ static void desks_fill(Panel *p) {
+     GList *kids = gtk_container_get_children(GTK_CONTAINER(p->desks));
+     for (GList *l = kids; l; l = l->next)
+         gtk_widget_destroy(l->data);
+     g_list_free(kids);
+-    if (g_ndesks < 2) { gtk_widget_hide(p->desks); return; }
+-    for (unsigned long d = 0; d < g_ndesks && d < 32; d++) {
+-        GtkWidget *b = gtk_button_new();
+-        gtk_widget_set_can_focus(b, FALSE);
+-        gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+-        GtkStyleContext *c = gtk_widget_get_style_context(b);
++    unsigned long n = MAX(g_ndesks, 1);
++    for (unsigned long d = 0; d < n && d < 32; d++) {
++        GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++        gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
++        GtkStyleContext *c = gtk_widget_get_style_context(dot);
+         gtk_style_context_add_class(c, "desk");
+-        if (d == g_cur_desk) gtk_style_context_add_class(c, "current");
+-        char *tip = g_strdup_printf(_("Desktop %lu"), d + 1);
+-        gtk_widget_set_tooltip_text(b, tip);
+-        g_free(tip);
+-        g_signal_connect(b, "clicked", G_CALLBACK(on_desk_clicked), GUINT_TO_POINTER(d));
+-        gtk_box_pack_start(GTK_BOX(p->desks), b, FALSE, FALSE, 0);
++        if (d == g_cur_desk || n == 1) gtk_style_context_add_class(c, "current");
++        gtk_box_pack_start(GTK_BOX(p->desks), dot, FALSE, FALSE, 0);
+     }
+     gtk_widget_show_all(p->desks);
+ }
+@@ -2452,6 +2446,9 @@
+ 
+ static GtkWidget *bat_area(void) {
+     GtkWidget *da = gtk_drawing_area_new();
++    /* no X window of its own: it would take the clicks meant for the
++     * status button around it (a click on the battery did nothing) */
++    gtk_widget_set_has_window(da, FALSE);
+     gtk_widget_set_size_request(da, 26, 16);
+     gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+     g_signal_connect(da, "draw", G_CALLBACK(on_bat_draw), NULL);
+@@ -2774,17 +2771,6 @@
+     return img;
+ }
+ 
+-static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb) {
+-    GtkWidget *b = gtk_button_new();
+-    GtkWidget *img = flat_image(icon);
+-    gtk_container_add(GTK_CONTAINER(b), img);
+-    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+-    gtk_widget_set_can_focus(b, FALSE);
+-    gtk_widget_set_tooltip_text(b, tip);
+-    g_signal_connect(b, "clicked", cb, NULL);
+-    return b;
+-}
+-
+ /* ---------- system tray (XEmbed) ---------- */
+ 
+ /* freedesktop System Tray 0.3: own _NET_SYSTEM_TRAY_S<n>, embed the icons
+@@ -3535,11 +3521,18 @@
+     GtkWidget *start = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+     gtk_widget_set_margin_start(start, EDGE_PX);   /* off the screen edge */
+     gtk_container_add(GTK_CONTAINER(sev), start);
+-    gtk_box_pack_start(GTK_BOX(start),
+-        icon_button("cocon-dash", _("Activities"), G_CALLBACK(on_dash)), FALSE, FALSE, 0);
++    /* Activities: the desktop dots in one button, as GNOME's (the app
++     * grid is on the dock) */
++    GtkWidget *act = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(act), GTK_RELIEF_NONE);
++    gtk_widget_set_can_focus(act, FALSE);
++    gtk_widget_set_tooltip_text(act, _("Activities"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(act), "activities");
++    g_signal_connect(act, "clicked", G_CALLBACK(on_dash), NULL);
+     p->desks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+     gtk_style_context_add_class(gtk_widget_get_style_context(p->desks), "desks");
+-    gtk_box_pack_start(GTK_BOX(start), p->desks, FALSE, FALSE, 0);
++    gtk_container_add(GTK_CONTAINER(act), p->desks);
++    gtk_box_pack_start(GTK_BOX(start), act, FALSE, FALSE, 0);
+     p->tasks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+     /* every window button the width of the widest (TITLE_CHARS at most),
+      * equal shares when short of room. Not width_chars on the label: it
+@@ -3565,6 +3558,7 @@
+                                               GTK_ICON_SIZE_MENU);
+     gtk_image_set_pixel_size(GTK_IMAGE(p->dnd_img), 14);
+     p->dot = gtk_drawing_area_new();
++    gtk_widget_set_has_window(p->dot, FALSE);   /* clicks go to the clock */
+     gtk_widget_set_size_request(p->dot, 14, 14);
+     gtk_widget_set_valign(p->dot, GTK_ALIGN_CENTER);
+     g_signal_connect(p->dot, "draw", G_CALLBACK(on_dot_draw), NULL);
+@@ -3679,8 +3673,8 @@
+         "#cocon-panel button.task.active { background: rgba(%d,%d,%d,0.16); }"
+         "#cocon-panel button.task.minimized label { color: rgba(%d,%d,%d,0.55); }"
+         "#cocon-panel button.task.urgent { background: rgba(%d,%d,%d,0.55); }"
+-        "#cocon-panel button.desk { background: rgba(%d,%d,%d,0.35); }"
+-        "#cocon-panel button.desk.current { background: rgb(%d,%d,%d); min-width: 18px; }"
++        "#cocon-panel .desks .desk { background: rgba(%d,%d,%d,0.35); }"
++        "#cocon-panel .desks .desk.current { background: rgb(%d,%d,%d); min-width: 22px; }"
+         "#cocon-panel-cal { background: rgb(%d,%d,%d); border: 1px solid rgba(%d,%d,%d,0.15); border-radius: %dpx; }"
+         "#cocon-panel-cal .day.today { background: rgb(%d,%d,%d); color: #ffffff; }"
+         "#cocon-panel-cal .day.other, #cocon-panel-cal .week,"
+@@ -3713,8 +3707,8 @@
+         "#cocon-panel button { padding: 0 6px; margin: 2px 1px; min-height: 0;"
+         " border: none; box-shadow: none; background: none; border-radius: 6px; }"
+         "#cocon-panel button.task { padding: 0 8px; }"
+-        "#cocon-panel .desks { margin: 0 6px; }"
+-        "#cocon-panel button.desk { min-width: 8px; min-height: 8px; padding: 0;"
++        "#cocon-panel button.activities { padding: 0 8px; border-radius: 99px; }"
++        "#cocon-panel .desks .desk { min-width: 8px; min-height: 8px; padding: 0;"
+         " margin: 0 3px; border-radius: 99px; }"
+         "#cocon-panel button.clock { padding: 0 12px; }"
+         "#cocon-panel button.clock.right { padding: 0 8px; }"
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -1043,8 +1043,28 @@
+     gboolean done = f && fprintf(f, "%d\n", v) > 0;
+     if (f && fclose(f) != 0)
+         done = FALSE;
+-    if (!done)
+-        g_warning("cocon-ctrl: cannot write %s (not in group video?)", path);
++    /* Debian: no udev rule, the file is root's. logind sets it for the
++     * session's own user (SetBrightness, as gnome-settings-daemon does),
++     * no group and no password needed. */
++    if (!done) {
++        GError *err = NULL;
++        GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
++        GVariant *r = bus ? g_dbus_connection_call_sync(bus,
++            "org.freedesktop.login1", "/org/freedesktop/login1/session/auto",
++            "org.freedesktop.login1.Session", "SetBrightness",
++            g_variant_new("(ssu)", "backlight", dev, (guint32)v), NULL,
++            G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &err) : NULL;
++        if (r) {
++            done = TRUE;
++            g_variant_unref(r);
++        }
++        if (!done)
++            g_warning("cocon-ctrl: cannot set %s: %s", path,
++                      err ? err->message : "no system bus");
++        g_clear_error(&err);
++        if (bus)
++            g_object_unref(bus);
++    }
+     g_free(path);
+ }
+ 
+@@ -2915,22 +2935,13 @@
+     return FALSE;
+ }
+ 
++/* Hide first: the dropdown is gone before the power dialog takes the
++ * screen. */
+ static void on_session_clicked(GtkButton *b, gpointer u) {
+-    const char *action = (const char *)u;
+-    char *cmd = g_strdup_printf("cocon-logout %s", action);
+-    (void)b;
+-    run_async(cmd);
+-    g_free(cmd);
+-    ctrl_hide();
+-}
+-
+-/* Hide first: the dropdown is gone before cocon-lock grabs the keyboard
+- * (it retries for 1 s anyway). */
+-static void on_lock_clicked(GtkButton *b, gpointer u) {
+     (void)b;
+     (void)u;
+     ctrl_hide();
+-    run_async("cocon-lock");
++    run_async("cocon-logout");
+ }
+ 
+ static void on_prefs_clicked(GtkButton *b, gpointer u) {
+@@ -3252,52 +3263,19 @@
+         gtk_box_pack_start(GTK_BOX(apps), sys_btn, TRUE, TRUE, 0);
+     if (mon_btn)
+         gtk_box_pack_start(GTK_BOX(apps), mon_btn, TRUE, TRUE, 0);
+-    if (pkg_btn || sys_btn || mon_btn || prefs)
+-        gtk_box_pack_start(GTK_BOX(vbox), arow, FALSE, FALSE, 0);
+-    else
+-        gtk_widget_destroy(arow);
++    /* One power button at the end, as GNOME's: it opens the power
++     * dialog of cocon-logout (lock, log out, suspend, restart, shut
++     * down; a click there acts at once) */
++    GtkWidget *pw = gtk_button_new_from_icon_name(
++        "system-shutdown-symbolic", GTK_ICON_SIZE_BUTTON);
++    gtk_widget_set_tooltip_text(pw, _("Power Off / Log Out"));
++    gtk_widget_set_name(pw, "power-button");
++    gtk_style_context_add_class(gtk_widget_get_style_context(pw), "sess");
++    g_signal_connect(pw, "clicked", G_CALLBACK(on_session_clicked), NULL);
++    gtk_box_pack_end(GTK_BOX(arow), pw, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(vbox), arow, FALSE, FALSE, 0);
+     g_free(prefs);
+ 
+-    /* Session row: the lock square (when cocon-lock is installed), then
+-     * Log Out / Restart / Shut Down, same layout as the apps row */
+-    GtkWidget *srow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+-    char *lock = g_find_program_in_path("cocon-lock");
+-    if (lock) {
+-        GtkWidget *l = gtk_button_new_from_icon_name(
+-            "system-lock-screen-symbolic", GTK_ICON_SIZE_BUTTON);
+-        gtk_widget_set_tooltip_text(l, _("Lock Screen"));
+-        gtk_style_context_add_class(gtk_widget_get_style_context(l), "sess");
+-        g_signal_connect(l, "clicked", G_CALLBACK(on_lock_clicked), NULL);
+-        gtk_box_pack_start(GTK_BOX(srow), l, FALSE, FALSE, 0);
+-    }
+-    g_free(lock);
+-    GtkWidget *sess = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+-    gtk_box_set_homogeneous(GTK_BOX(sess), TRUE);
+-    gtk_box_pack_start(GTK_BOX(srow), sess, TRUE, TRUE, 0);
+-    struct {
+-        const char *label;
+-        const char *icon;
+-        const char *action;
+-        gboolean danger;
+-    } buttons[] = {
+-        { N_("Log Out"), "system-log-out-symbolic", "exit", FALSE },
+-        { N_("Restart"), "system-reboot-symbolic", "reboot", FALSE },
+-        { N_("Shut Down"), "system-shutdown-symbolic", "halt", TRUE },
+-    };
+-    for (unsigned i = 0; i < 3; i++) {
+-        GtkWidget *b = gtk_button_new_with_label(_(buttons[i].label));
+-        GtkWidget *bi = gtk_image_new_from_icon_name(buttons[i].icon,
+-            GTK_ICON_SIZE_BUTTON);
+-        gtk_button_set_image(GTK_BUTTON(b), bi);
+-        gtk_style_context_add_class(gtk_widget_get_style_context(b), "sess");
+-        if (buttons[i].danger)
+-            gtk_style_context_add_class(gtk_widget_get_style_context(b), "power");
+-        g_signal_connect(b, "clicked", G_CALLBACK(on_session_clicked),
+-            (gpointer)buttons[i].action);
+-        gtk_box_pack_start(GTK_BOX(sess), b, TRUE, TRUE, 0);
+-    }
+-    gtk_box_pack_start(GTK_BOX(vbox), srow, FALSE, FALSE, 0);
+-
+     g_signal_connect(g_win, "key-press-event", G_CALLBACK(on_win_key), NULL);
+     g_signal_connect(g_win, "focus-out-event", G_CALLBACK(on_win_focus_out), NULL);
+ }
+--- a/logout/src/cocon-logout.c
++++ b/logout/src/cocon-logout.c
+@@ -98,20 +98,46 @@
+     _exit(0);
+ }
+ 
++/* Debian: reboot and poweroff are in /usr/sbin, outside a user's PATH,
++ * and as a user only systemctl may ask logind (polkit lets the active
++ * local session do it without a password). The SliTaz commands stay as
++ * the fallback. */
+ static void do_reboot(void) {
+     if (dbg())
+         g_printerr("cocon-logout: reboot\n");
+-    if (system("reboot 2>/dev/null") != 0)
++    if (system("systemctl reboot 2>/dev/null") != 0 &&
++        system("reboot 2>/dev/null") != 0)
+         system("reboot -f 2>/dev/null");
+ }
+ 
+ static void do_halt(void) {
+     if (dbg())
+         g_printerr("cocon-logout: halt\n");
+-    if (system("poweroff 2>/dev/null") != 0)
++    if (system("systemctl poweroff 2>/dev/null") != 0 &&
++        system("poweroff 2>/dev/null") != 0)
+         system("poweroff -f 2>/dev/null");
+ }
+ 
++/* logind's answer to CanSuspend etc.: "yes" (or "challenge", a password
++ * dialog) when the action is possible. FALSE without logind. */
++static gboolean logind_can(const char *method) {
++    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
++    if (!bus)
++        return FALSE;
++    GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.login1",
++        "/org/freedesktop/login1", "org.freedesktop.login1.Manager", method,
++        NULL, G_VARIANT_TYPE("(s)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
++    gboolean ok = FALSE;
++    if (r) {
++        const char *v;
++        g_variant_get(r, "(&s)", &v);
++        ok = !strcmp(v, "yes") || !strcmp(v, "challenge");
++        g_variant_unref(r);
++    }
++    g_object_unref(bus);
++    return ok;
++}
++
+ /* Lock: the session and its windows stay. cocon-lock is optional, the
+  * button only shows when it is installed. Our overlay is gone by now:
+  * sync so the X server has unmapped it before cocon-lock grabs. */
+@@ -145,7 +171,7 @@
+ 
+ /* Suspend shows only when the helper may run without a password and the
+  * kernel can suspend to RAM. */
+-static gboolean have_suspend(void) {
++static gboolean have_helper_suspend(void) {
+     if (!g_file_test(CTRL_HELPER, G_FILE_TEST_IS_EXECUTABLE))
+         return FALSE;
+     const char *argv[6];
+@@ -159,6 +185,11 @@
+     return g_spawn_check_exit_status(st, NULL);
+ }
+ 
++/* Debian: logind suspends for the active session (systemctl suspend) */
++static gboolean have_suspend(void) {
++    return logind_can("CanSuspend") || have_helper_suspend();
++}
++
+ /* lock.conf [lock] suspend, the cocon-prefs switch (default on) */
+ static gboolean lock_before_suspend(void) {
+     gboolean on = TRUE;
+@@ -190,7 +221,12 @@
+     gboolean lock = have_lock() && lock_before_suspend();
+     if (lock)
+         argv[i++] = "cocon-lock";
+-    helper_argv(argv + i, "suspend");
++    if (logind_can("CanSuspend")) {
++        argv[i++] = "systemctl";
++        argv[i++] = "suspend";
++        argv[i] = NULL;
++    } else
++        helper_argv(argv + i, "suspend");
+     if (dbg())
+         g_printerr("cocon-logout: suspend%s\n", lock ? " (locked)" : "");
+     gdk_display_sync(gdk_display_get_default());
+@@ -265,16 +301,52 @@
+     gtk_main_quit();
+ }
+ 
+-/* Fullscreen dark window + centered content box. Caller packs widgets
+- * into `content`, runs gtk_main(), reads o.response. */
++/* Click outside the card: cancel, as with Escape */
++static gboolean overlay_press(GtkWidget *w, GdkEventButton *e, gpointer u) {
++    Overlay *o = u;
++    GtkWidget *card = g_object_get_data(G_OBJECT(w), "card");
++    GtkAllocation a;
++    gtk_widget_get_allocation(card, &a);
++    if (e->button == 1 && (e->x < a.x || e->y < a.y ||
++                           e->x >= a.x + a.width || e->y >= a.y + a.height)) {
++        o->response = 0;
++        gtk_main_quit();
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* Fullscreen dimmed window + a dark rounded card in the middle, as
++ * GNOME's end-session dialog. Caller packs widgets into the returned
++ * card, runs gtk_main() (overlay_end), reads o.response. */
+ static GtkWidget *overlay_begin(Overlay *o, const char *icon) {
+     static gboolean css_done = FALSE;
+     if (!css_done) {
+         GtkCssProvider *css = gtk_css_provider_new();
+         /* Without a compositor the alpha renders as solid black: fine. */
+         gtk_css_provider_load_from_data(css,
+-            "#cocon-logout { background-color: rgba(0,0,0,0.78); }"
+-            "#cocon-logout button { padding: 10px 18px; font-size: 13px; }",
++            "#cocon-logout { background-color: rgba(0,0,0,0.55); }"
++            "#power-card { background-color: #2e2e32; border-radius: 18px;"
++            " padding: 26px 30px 22px 30px; box-shadow: 0 6px 24px rgba(0,0,0,0.45); }"
++            "#power-card label { color: #e6e8ed; }"
++            "#power-card label.title { font-size: 15pt; font-weight: bold; color: #ffffff; }"
++            "#power-card button { border: none; background-image: none; box-shadow: none;"
++            " text-shadow: none; -gtk-icon-shadow: none; color: #ffffff; }"
++            "#power-card button.tile { background-color: transparent; padding: 8px 6px;"
++            " border-radius: 14px; outline-color: transparent; }"
++            "#power-card button.tile .circle { min-width: 64px; min-height: 64px;"
++            " border-radius: 999px; background-color: alpha(#ffffff, 0.10); }"
++            "#power-card button.tile:hover .circle,"
++            " #power-card button.tile:focus .circle { background-color: alpha(#ffffff, 0.20); }"
++            "#power-card button.tile:active .circle { background-color: alpha(#ffffff, 0.28); }"
++            "#power-card button.tile.danger .circle { background-color: #c01c28; }"
++            "#power-card button.tile.danger:hover .circle,"
++            " #power-card button.tile.danger:focus .circle { background-color: #e01b24; }"
++            "#power-card button.tile label { font-size: 10.5pt; }"
++            "#power-card button.plain { padding: 8px 22px; border-radius: 999px;"
++            " background-color: alpha(#ffffff, 0.10); }"
++            "#power-card button.plain:hover { background-color: alpha(#ffffff, 0.16); }"
++            "#power-card button.plain.suggested-action { background-color: @theme_selected_bg_color; }",
+             -1, NULL);
+         gtk_style_context_add_provider_for_screen(
+             gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
+@@ -285,22 +357,29 @@
+     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+     o->win = win;
+     gtk_widget_set_name(win, "cocon-logout");
+-    gtk_window_set_title(GTK_WINDOW(win), _("SliTaz Logout"));
++    gtk_window_set_title(GTK_WINDOW(win), _("Power Off"));
+     gtk_window_set_icon_name(GTK_WINDOW(win), icon);
+     gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(win), TRUE);
++    gtk_window_set_skip_pager_hint(GTK_WINDOW(win), TRUE);
+     gtk_window_fullscreen(GTK_WINDOW(win));
+     gtk_window_stick(GTK_WINDOW(win));
++    GdkScreen *scr = gtk_widget_get_screen(win);
++    GdkVisual *v = gdk_screen_get_rgba_visual(scr);
++    if (v && gdk_screen_is_composited(scr))
++        gtk_widget_set_visual(win, v);
++    gtk_widget_set_app_paintable(win, FALSE);
+     g_signal_connect(win, "key-press-event", G_CALLBACK(overlay_key), o);
++    gtk_widget_add_events(win, GDK_BUTTON_PRESS_MASK);
++    g_signal_connect(win, "button-press-event", G_CALLBACK(overlay_press), o);
+ 
+-    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
++    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
++    gtk_widget_set_name(content, "power-card");
+     gtk_widget_set_halign(content, GTK_ALIGN_CENTER);
+     gtk_widget_set_valign(content, GTK_ALIGN_CENTER);
+-    /* Taller box: generous padding around a ~340px column. */
+-    gtk_widget_set_size_request(content, 340, -1);
+-    gtk_container_set_border_width(GTK_CONTAINER(content), 36);
+     gtk_container_add(GTK_CONTAINER(win), content);
++    g_object_set_data(G_OBJECT(win), "card", content);
+     return content;
+ }
+ 
+@@ -312,7 +391,7 @@
+         gtk_button_set_image(GTK_BUTTON(b), img);
+         gtk_button_set_image_position(GTK_BUTTON(b), GTK_POS_LEFT);
+     }
+-    gtk_widget_set_size_request(b, 300, 52);
++    gtk_style_context_add_class(gtk_widget_get_style_context(b), "plain");
+     g_object_set_data(G_OBJECT(b), "resp", GINT_TO_POINTER(resp));
+     g_signal_connect(b, "clicked", G_CALLBACK(overlay_done), o);
+     return b;
+@@ -386,9 +465,9 @@
+     gtk_widget_set_halign(row, GTK_ALIGN_CENTER);
+     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 10);
+     GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
+-    gtk_widget_set_size_request(cancel, 140, 44);
+     GtkWidget *ok = action_button(_("OK"), NULL, 1, &o);
+-    gtk_widget_set_size_request(ok, 140, 44);
++    gtk_style_context_add_class(gtk_widget_get_style_context(ok),
++                                "suggested-action");
+     gtk_box_pack_start(GTK_BOX(row), cancel, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(row), ok, FALSE, FALSE, 0);
+ 
+@@ -399,43 +478,71 @@
+ 
+ /* ---------- main action dialog ---------- */
+ 
++/* One big round tile: the symbol in a circle, the name under it, as the
++ * "Turn off computer" box of Windows XP in the Gooseberry look. A click
++ * runs the action at once. */
++static GtkWidget *tile(const char *label, const char *icon, int resp,
++        gboolean danger, Overlay *o) {
++    GtkWidget *b = gtk_button_new();
++    GtkStyleContext *c = gtk_widget_get_style_context(b);
++    gtk_style_context_add_class(c, "tile");
++    if (danger)
++        gtk_style_context_add_class(c, "danger");
++    gtk_widget_set_tooltip_text(b, label);
++    GtkWidget *v = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
++    GtkWidget *circle = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
++    gtk_style_context_add_class(gtk_widget_get_style_context(circle), "circle");
++    gtk_widget_set_halign(circle, GTK_ALIGN_CENTER);
++    GtkWidget *img = gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), 28);
++    gtk_widget_set_valign(img, GTK_ALIGN_CENTER);
++    gtk_box_set_center_widget(GTK_BOX(circle), img);
++    gtk_box_pack_start(GTK_BOX(v), circle, FALSE, FALSE, 0);
++    GtkWidget *l = gtk_label_new(label);
++    gtk_box_pack_start(GTK_BOX(v), l, FALSE, FALSE, 0);
++    gtk_container_add(GTK_CONTAINER(b), v);
++    gtk_widget_set_size_request(b, 96, -1);
++    g_object_set_data(G_OBJECT(b), "resp", GINT_TO_POINTER(resp));
++    g_signal_connect(b, "clicked", G_CALLBACK(overlay_done), o);
++    return b;
++}
++
+ static Action choice_dialog(void) {
+     Overlay o;
+-    GtkWidget *box = overlay_begin(&o, "cocon-logout");
+-    GtkWidget *img = gtk_image_new_from_icon_name(
+-        "cocon-logout", GTK_ICON_SIZE_DIALOG);
+-    gtk_image_set_pixel_size(GTK_IMAGE(img), 64);
+-    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 6);
+-    GtkWidget *label = gtk_label_new(NULL);
+-    gtk_label_set_justify(GTK_LABEL(label), GTK_JUSTIFY_CENTER);
+-    gtk_widget_set_halign(label, GTK_ALIGN_CENTER);
+-    gtk_label_set_markup(GTK_LABEL(label),
+-        g_strdup_printf("<b><big>%s</big></b>",
+-            _("SliTaz Logout - Please choose an action:")));
+-    gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 10);
++    GtkWidget *box = overlay_begin(&o, "system-shutdown");
++    GtkWidget *label = gtk_label_new(_("Power Off"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(label), "title");
++    gtk_widget_set_halign(label, GTK_ALIGN_START);
++    gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+ 
+     /* Response ids mirror the old yad --button exit codes (4/3/2). */
++    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
++    gtk_box_set_homogeneous(GTK_BOX(row), TRUE);
++    gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
+     if (have_lock())
+-        gtk_box_pack_start(GTK_BOX(box),
+-            action_button(_("Lock screen"), "system-lock-screen", 5, &o),
+-            FALSE, FALSE, 0);
++        gtk_box_pack_start(GTK_BOX(row),
++            tile(_("Lock"), "system-lock-screen-symbolic", 5, FALSE, &o),
++            TRUE, TRUE, 0);
++    gtk_box_pack_start(GTK_BOX(row),
++        tile(_("Log Out"), "system-log-out-symbolic", 4, FALSE, &o),
++        TRUE, TRUE, 0);
+     if (have_suspend())
+-        gtk_box_pack_start(GTK_BOX(box),
+-            action_button(_("Suspend"), "system-suspend", 6, &o),
+-            FALSE, FALSE, 0);
+-    gtk_box_pack_start(GTK_BOX(box),
+-        action_button(_("Close X session"), "system-log-out", 4, &o),
+-        FALSE, FALSE, 0);
+-    gtk_box_pack_start(GTK_BOX(box),
+-        action_button(_("Reboot system"), "system-reboot", 3, &o),
+-        FALSE, FALSE, 0);
+-    gtk_box_pack_start(GTK_BOX(box),
+-        action_button(_("Shutdown system"), "system-shutdown", 2, &o),
+-        FALSE, FALSE, 0);
+-    gtk_box_pack_start(GTK_BOX(box),
+-        action_button(_("Cancel"), NULL, 0, &o),
+-        FALSE, FALSE, 0);
++        gtk_box_pack_start(GTK_BOX(row),
++            tile(_("Suspend"), "weather-clear-night-symbolic", 6, FALSE, &o),
++            TRUE, TRUE, 0);
++    gtk_box_pack_start(GTK_BOX(row),
++        tile(_("Restart"), "system-reboot-symbolic", 3, FALSE, &o),
++        TRUE, TRUE, 0);
++    GtkWidget *off = tile(_("Shut Down"), "system-shutdown-symbolic", 2, TRUE, &o);
++    gtk_box_pack_start(GTK_BOX(row), off, TRUE, TRUE, 0);
+ 
++    GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++    GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
++    gtk_box_pack_end(GTK_BOX(bottom), cancel, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), bottom, FALSE, FALSE, 0);
++
++    gtk_widget_show_all(o.win);
++    gtk_widget_grab_focus(off);
+     overlay_end(&o);
+     switch (o.response) {
+     case 6: return ACT_SUSPEND;
+@@ -495,8 +602,10 @@
+         }
+     }
+ 
+-    if (a == ACT_NONE)
++    if (a == ACT_NONE) {
+         a = choice_dialog();
++        opt_force = TRUE;   /* the choice is the confirmation */
++    }
+     if (a == ACT_NONE)
+         return 0; /* cancelled */
+     /* nothing is lost on a lock or a suspend: no confirmation */
+--- a/mon/src/cocon-mon.c
++++ b/mon/src/cocon-mon.c
+@@ -1293,12 +1293,15 @@
+     gtk_widget_set_name(g_win, "cocon-mon");
+ 
+     gtk_css_provider_load_from_data(css,
+-        "#cocon-mon .card { background: alpha(@fg_color, 0.05); "
+-        "border: 1px solid alpha(@fg_color, 0.08); border-radius: 10px; "
+-        "padding: 12px 14px; }"
+-        "#cocon-mon .card-title { color: @fg_color; font-weight: bold; }"
+-        "#cocon-mon .card-value { color: @fg_color; font-size: 20px; font-weight: bold; }"
+-        "#cocon-mon .card-sub { color: @insensitive_fg_color; font-size: 12px; }", -1, NULL);
++        /* theme_* names: every GTK 3 theme defines them (fg_color is
++         * Adwaita's own; without it the titles were white on grey and
++         * the borders black or white) */
++        "#cocon-mon .card { background: @theme_base_color; "
++        "border: 1px solid alpha(@theme_fg_color, 0.10); border-radius: 12px; "
++        "box-shadow: 0 1px 2px alpha(black, 0.08); padding: 12px 14px; }"
++        "#cocon-mon .card-title { color: @theme_fg_color; font-weight: bold; }"
++        "#cocon-mon .card-value { color: @theme_fg_color; font-size: 20px; font-weight: bold; }"
++        "#cocon-mon .card-sub { color: alpha(@theme_fg_color, 0.60); font-size: 12px; }", -1, NULL);
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     g_object_unref(css);
