@@ -1,3 +1,13 @@
+cocon (0~hg20261205.r232-24) unstable; urgency=medium
+
+  * Patch 0033: a power icon in the top bar's corner opens the Leave
+    dialog (the status block keeps the quick settings); the quick
+    settings button reads "Leave…"; the dialog in two groups (session,
+    machine) with circular arrows for Restart; Super+A toggles the app
+    grid (cocon-dash --toggle-apps); a 1 px sidebar line in Files.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Mon, 14 Dec 2026 11:00:00 +0530
+
 cocon (0~hg20261205.r232-23) unstable; urgency=medium
 
   * Patch 0032: the desktop dots inside one Activities button, as GNOME's

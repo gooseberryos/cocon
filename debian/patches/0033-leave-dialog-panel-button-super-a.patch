@@ -1,0 +1,215 @@
+Description: Leave dialog and its top bar button, Super+A toggles, thin sidebar line
+  * panel: a power icon of its own in the top bar's corner opens the
+    Leave dialog (cocon-logout); the status block beside it (network,
+    sound, battery) opens the quick settings and no longer ends with a
+    power-like icon, which looked like a power button.
+  * cocon-ctrl: the quick settings button reads "Leave…" (icon and text).
+  * cocon-logout: the dialog is called Leave; one row in two groups,
+    the session (Lock, Log Out) and, after a gap, the machine (Suspend,
+    Restart, Shut Down), so the red Shut Down is far from Lock. Restart
+    shows circular arrows: the themes' reboot symbol is a power symbol
+    with an arrow, too close to Shut Down beside it.
+  * cocon-dash: --toggle-apps, for Super+A as in GNOME: opens the app
+    grid, closes it when it is showing, goes to it from the overview.
+  * cocon-files: the sidebar edge is a 1 px line, as GNOME Files: the
+    4 px bar plus Greybird's 8 px separator padding made a 12 px band.
+Forwarded: not-needed
+Last-Update: 2026-12-14
+---
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -1827,6 +1827,7 @@
+ 
+ /* the overview first, like Super; the dock's button opens the app grid */
+ static void on_dash(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-dash --toggle-overview"); }
++static void on_leave(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-logout"); }
+ 
+ static gboolean on_start_scroll(GtkWidget *w, GdkEventScroll *e, gpointer u) {
+     (void)w; (void)u;
+@@ -2693,15 +2694,10 @@
+     GtkWidget *bat = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+     gtk_box_pack_start(GTK_BOX(bat), p->bat_img, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(bat), p->bat_lbl, FALSE, FALSE, 0);
+-    /* the cocon-ctrl icon closes the block: color on the right too, and
+-     * says where the click goes */
+-    GtkWidget *ctrl = flat_image("cocon-ctrl");
+-    gtk_widget_set_margin_start(ctrl, 2);
+     gtk_box_pack_start(GTK_BOX(box), p->net_img, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(box), p->bt_img, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(box), p->vol_img, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(box), bat, FALSE, FALSE, 0);
+-    gtk_box_pack_start(GTK_BOX(box), ctrl, FALSE, FALSE, 0);
+     gtk_container_add(GTK_CONTAINER(b), box);
+     gtk_widget_set_has_tooltip(b, TRUE);
+     g_signal_connect(b, "query-tooltip", G_CALLBACK(on_status_tooltip), NULL);
+@@ -3581,6 +3577,16 @@
+         status_build(p), FALSE, FALSE, 0);
+     if (g_cfg.clock_right)
+         gtk_box_pack_start(GTK_BOX(end), p->clock, FALSE, FALSE, 0);
++    /* Leave, in the corner: the power dialog of cocon-logout (the status
++     * block beside it opens the quick settings) */
++    GtkWidget *leave = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(leave), GTK_RELIEF_NONE);
++    gtk_widget_set_can_focus(leave, FALSE);
++    gtk_widget_set_tooltip_text(leave, _("Leave…"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(leave), "leave");
++    gtk_container_add(GTK_CONTAINER(leave), flat_image("system-shutdown"));
++    g_signal_connect(leave, "clicked", G_CALLBACK(on_leave), NULL);
++    gtk_box_pack_start(GTK_BOX(end), leave, FALSE, FALSE, 0);
+     gtk_box_pack_end(GTK_BOX(bar), end, FALSE, FALSE, 0);
+ 
+     gtk_container_add(GTK_CONTAINER(p->win), bar);
+@@ -3713,6 +3719,7 @@
+         "#cocon-panel button.clock { padding: 0 12px; }"
+         "#cocon-panel button.clock.right { padding: 0 8px; }"
+         "#cocon-panel button.status { padding: 0 10px; }"
++        "#cocon-panel button.leave { padding: 0 8px; }"
+         "#cocon-panel label.low { color: #e01b24; font-weight: bold; }"
+         "label.tip-title { font-weight: bold; font-size: 105%; }"
+         "label.tip-sub, label.tip-hint { font-size: 90%; opacity: 0.7; }"
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -3263,12 +3263,14 @@
+         gtk_box_pack_start(GTK_BOX(apps), sys_btn, TRUE, TRUE, 0);
+     if (mon_btn)
+         gtk_box_pack_start(GTK_BOX(apps), mon_btn, TRUE, TRUE, 0);
+-    /* One power button at the end, as GNOME's: it opens the power
+-     * dialog of cocon-logout (lock, log out, suspend, restart, shut
+-     * down; a click there acts at once) */
+-    GtkWidget *pw = gtk_button_new_from_icon_name(
+-        "system-shutdown-symbolic", GTK_ICON_SIZE_BUTTON);
+-    gtk_widget_set_tooltip_text(pw, _("Power Off / Log Out"));
++    /* Leave… at the end: it opens the Leave dialog of cocon-logout
++     * (lock, log out, suspend, restart, shut down; a click there acts
++     * at once) */
++    GtkWidget *pw = gtk_button_new_with_label(_("Leave…"));
++    gtk_button_set_image(GTK_BUTTON(pw), gtk_image_new_from_icon_name(
++        "system-shutdown-symbolic", GTK_ICON_SIZE_BUTTON));
++    gtk_button_set_always_show_image(GTK_BUTTON(pw), TRUE);
++    gtk_widget_set_tooltip_text(pw, _("Lock, log out, restart or shut down"));
+     gtk_widget_set_name(pw, "power-button");
+     gtk_style_context_add_class(gtk_widget_get_style_context(pw), "sess");
+     g_signal_connect(pw, "clicked", G_CALLBACK(on_session_clicked), NULL);
+--- a/logout/src/cocon-logout.c
++++ b/logout/src/cocon-logout.c
+@@ -357,7 +357,7 @@
+     GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+     o->win = win;
+     gtk_widget_set_name(win, "cocon-logout");
+-    gtk_window_set_title(GTK_WINDOW(win), _("Power Off"));
++    gtk_window_set_title(GTK_WINDOW(win), _("Leave"));
+     gtk_window_set_icon_name(GTK_WINDOW(win), icon);
+     gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+@@ -510,31 +510,41 @@
+ static Action choice_dialog(void) {
+     Overlay o;
+     GtkWidget *box = overlay_begin(&o, "system-shutdown");
+-    GtkWidget *label = gtk_label_new(_("Power Off"));
++    GtkWidget *label = gtk_label_new(_("Leave"));
+     gtk_style_context_add_class(gtk_widget_get_style_context(label), "title");
+     gtk_widget_set_halign(label, GTK_ALIGN_START);
+     gtk_box_pack_start(GTK_BOX(box), label, FALSE, FALSE, 0);
+ 
+-    /* Response ids mirror the old yad --button exit codes (4/3/2). */
+-    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+-    gtk_box_set_homogeneous(GTK_BOX(row), TRUE);
++    /* One row in two groups, the least drastic first: the session (Lock,
++     * Log Out), a gap, then the machine (Suspend, Restart, Shut Down),
++     * so the red Shut Down is far from Lock. Response ids mirror the
++     * old yad --button exit codes (4/3/2). */
++    GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 30);
+     gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 0);
++    GtkWidget *sess = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
++    GtkWidget *mach = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
++    gtk_box_set_homogeneous(GTK_BOX(sess), TRUE);
++    gtk_box_set_homogeneous(GTK_BOX(mach), TRUE);
++    gtk_box_pack_start(GTK_BOX(row), sess, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(row), mach, FALSE, FALSE, 0);
+     if (have_lock())
+-        gtk_box_pack_start(GTK_BOX(row),
++        gtk_box_pack_start(GTK_BOX(sess),
+             tile(_("Lock"), "system-lock-screen-symbolic", 5, FALSE, &o),
+             TRUE, TRUE, 0);
+-    gtk_box_pack_start(GTK_BOX(row),
++    gtk_box_pack_start(GTK_BOX(sess),
+         tile(_("Log Out"), "system-log-out-symbolic", 4, FALSE, &o),
+         TRUE, TRUE, 0);
+     if (have_suspend())
+-        gtk_box_pack_start(GTK_BOX(row),
++        gtk_box_pack_start(GTK_BOX(mach),
+             tile(_("Suspend"), "weather-clear-night-symbolic", 6, FALSE, &o),
+             TRUE, TRUE, 0);
+-    gtk_box_pack_start(GTK_BOX(row),
+-        tile(_("Restart"), "system-reboot-symbolic", 3, FALSE, &o),
++    /* circular arrows: the reboot symbol of the icon themes is a power
++     * symbol with an arrow, too close to Shut Down beside it */
++    gtk_box_pack_start(GTK_BOX(mach),
++        tile(_("Restart"), "view-refresh-symbolic", 3, FALSE, &o),
+         TRUE, TRUE, 0);
+     GtkWidget *off = tile(_("Shut Down"), "system-shutdown-symbolic", 2, TRUE, &o);
+-    gtk_box_pack_start(GTK_BOX(row), off, TRUE, TRUE, 0);
++    gtk_box_pack_start(GTK_BOX(mach), off, TRUE, TRUE, 0);
+ 
+     GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+     GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -1019,6 +1019,13 @@
+     else dash_show();
+ }
+ 
++/* Super+A, as GNOME's: the app grid, closed again when it is already
++ * showing; from the overview it goes to the app grid */
++static void dash_toggle_apps(void) {
++    if (dash_visible() && page_is("apps")) dash_hide();
++    else dash_show();
++}
++
+ static void dash_toggle_overview(void) {
+     if (dash_visible()) dash_hide();
+     else dash_overview();
+@@ -2219,7 +2226,7 @@
+     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
+     gboolean do_swipe_up = FALSE, do_swipe_down = FALSE, do_overview = FALSE;
+-    gboolean do_toggle_ov = FALSE;
++    gboolean do_toggle_ov = FALSE, do_toggle_apps = FALSE;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+@@ -2231,6 +2238,8 @@
+         else if (!strcmp(argv[i], "--overview")) do_overview = TRUE;
+         /* the panel's button: the overview first, like Super */
+         else if (!strcmp(argv[i], "--toggle-overview")) do_toggle_ov = TRUE;
++        /* Super+A */
++        else if (!strcmp(argv[i], "--toggle-apps")) do_toggle_apps = TRUE;
+         else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
+     }
+     g_strfreev(argv);
+@@ -2239,6 +2248,7 @@
+     else if (do_swipe_up || do_swipe_down) dash_swipe(do_swipe_up);
+     else if (do_overview) dash_overview();
+     else if (do_toggle_ov) dash_toggle_overview();
++    else if (do_toggle_apps) dash_toggle_apps();
+     else if (do_show) dash_show();
+     else if (do_toggle) dash_toggle();
+     else g_application_activate(app);
+--- a/files/src/cocon-files.c
++++ b/files/src/cocon-files.c
+@@ -6690,11 +6690,11 @@
+     "  border-top: 1px solid alpha(currentColor, 0.15);"
+     "  border-left: 1px solid alpha(currentColor, 0.15); }"
+     "#cocon-files .cocon-empty { font-size: 15px; opacity: 0.55; }"
+-    /* sidebar edge: one solid bar as in Pli and TazTerm, no grip dots,
+-     * no theme margins, no border */
+-    "#cocon-files paned > separator { min-width: 4px; margin: 0;"
++    /* sidebar edge: a 1 px line, as GNOME Files; no grip dots, no theme
++     * margins or padding (Greybird pads it by 8 px: a 12 px grey bar) */
++    "#cocon-files paned > separator { min-width: 1px; margin: 0; padding: 0;"
+     "  border: none; background-image: none; -gtk-icon-source: none;"
+-    "  background-color: alpha(currentColor, 0.05); }"
++    "  background-color: alpha(currentColor, 0.15); }"
+     "#cocon-files placessidebar, #cocon-files placessidebar > * { border: none; }"
+     /* its section lines run up to the bar */
+     "#cocon-files placessidebar separator { margin-left: 0; margin-right: 0; }"
