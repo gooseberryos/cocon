@@ -15,8 +15,8 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-08
 ---
---- a/dock/src/cocon-dock.c	2026-12-08 14:04:50.409859602 +0530
-+++ b/dock/src/cocon-dock.c	2026-12-08 23:44:49.636771064 +0530
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
 @@ -7,6 +7,12 @@
   *   current desktop, hidden otherwise; touching the bottom edge with the
   *   pointer reveals it. Pure overlay: no strut, maximized windows keep
@@ -49,7 +49,7 @@ Last-Update: 2026-12-08
  #define SIZE_DEFAULT 48
  
  typedef struct {
-@@ -64,6 +71,9 @@
+@@ -64,6 +71,9 @@ typedef struct {
      char      *comment;
      GIcon     *icon;        /* owned ref (may be NULL) */
      GtkWidget *btn;         /* dock button (our ref while attached) */
@@ -59,7 +59,7 @@ Last-Update: 2026-12-08
  } CoconFav;
  
  /* Last resort when no favorites file exists (same list as
-@@ -106,6 +116,9 @@
+@@ -106,6 +116,9 @@ static GFileMonitor *g_fav_mon = NULL, *g_dir_mon = NULL, *g_conf_mon = NULL;
  static guint g_fav_debounce = 0; /* coalesce monitor event bursts */
  static guint g_apps_debounce = 0; /* same, for installed apps changes */
  static void prefs_show(void);
@@ -69,7 +69,7 @@ Last-Update: 2026-12-08
  static void dock_position(void);
  static gboolean mapped_in_x(void);
  static void dock_shape(void);
-@@ -294,7 +307,7 @@
+@@ -294,7 +307,7 @@ static void favorites_remove(const char *id) {
  /* ---------- icon size: --size > env > dock.conf > 48 ---------- */
  
  static int clamp_size(int s) {
@@ -78,7 +78,7 @@ Last-Update: 2026-12-08
  }
  
  /* A [dock] key (new string, stripped) from the user's dock.conf, else
-@@ -492,9 +505,25 @@
+@@ -492,9 +505,25 @@ static void on_btn_clicked(GtkButton *b, gpointer u) {
       * hovering the bar extends via the zone refresh anyway. */
      g_hold_until = g_get_monotonic_time() + (gint64)CLICK_HOLD_MS * 1000;
      g_pending_hide = TRUE;
@@ -104,7 +104,7 @@ Last-Update: 2026-12-08
  /* Right-click a dock icon: remove it from favorites. */
  static gboolean on_btn_press(GtkWidget *w, GdkEventButton *e, gpointer u) {
      (void)w;
-@@ -505,11 +534,22 @@
+@@ -505,11 +534,22 @@ static gboolean on_btn_press(GtkWidget *w, GdkEventButton *e, gpointer u) {
      g_signal_connect_swapped(prefs, "activate", G_CALLBACK(prefs_show), NULL);
      gtk_container_add(GTK_CONTAINER(menu), prefs);
      gtk_container_add(GTK_CONTAINER(menu), gtk_separator_menu_item_new());
@@ -132,7 +132,7 @@ Last-Update: 2026-12-08
      gtk_container_add(GTK_CONTAINER(menu), item);
      gtk_widget_show_all(menu);
      /* One-shot menu: destroy it once dismissed (chosen or cancelled). */
-@@ -557,7 +597,26 @@
+@@ -557,7 +597,26 @@ static GtkWidget *make_btn(CoconFav *a) {
          gtk_image_set_pixel_size(GTK_IMAGE(img), g_icon_size);
      }
      if (raw) g_object_unref(raw);
@@ -160,7 +160,7 @@ Last-Update: 2026-12-08
      char *tip = a->comment[0] ? g_strdup_printf("%s\n%s", a->name, a->comment)
                                : g_strdup(a->name);
      gtk_widget_set_tooltip_text(btn, tip);
-@@ -565,6 +624,7 @@
+@@ -565,6 +624,7 @@ static GtkWidget *make_btn(CoconFav *a) {
      gtk_widget_set_can_focus(btn, FALSE);
      g_signal_connect(btn, "clicked", G_CALLBACK(on_btn_clicked), a);
      g_signal_connect(btn, "button-press-event", G_CALLBACK(on_btn_press), a);
@@ -168,7 +168,7 @@ Last-Update: 2026-12-08
      return btn;
  }
  
-@@ -586,6 +646,22 @@
+@@ -586,6 +646,22 @@ static void rebuild_dock(void) {
          g_object_ref_sink(a->btn);
          gtk_container_add(GTK_CONTAINER(g_box), a->btn);
      }
@@ -191,7 +191,7 @@ Last-Update: 2026-12-08
      gtk_widget_show_all(g_box);
      apps_btn_build();
      dock_position();
-@@ -993,9 +1069,211 @@
+@@ -993,9 +1069,211 @@ static gboolean pointer_in_zone(void) {
      return y >= g.y + g.height - HOLD_PX;
  }
  
@@ -403,7 +403,7 @@ Last-Update: 2026-12-08
      if (!g_autohide) {
          /* Always on screen (strut reserved), except over a fullscreen app. */
          if (has_fullscreen_on_current()) {
-@@ -1174,9 +1452,17 @@
+@@ -1174,9 +1452,17 @@ static gboolean dock_theme_css(gpointer data) {
      char *css = g_strdup_printf(
          "#cocon-dock { background: rgba(%d,%d,%d,%s); border-radius: %dpx; }"
          "#cocon-dock button { border-radius: %dpx; }"
@@ -422,7 +422,7 @@ Last-Update: 2026-12-08
          (int)(fg.red * 255), (int)(fg.green * 255), (int)(fg.blue * 255));
      gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
      g_free(css);
-@@ -1339,6 +1625,7 @@
+@@ -1339,6 +1625,7 @@ static gboolean apps_debounced(gpointer u) {
      for (GList *l = kids; l; l = l->next)
          gtk_container_remove(GTK_CONTAINER(g_box), GTK_WIDGET(l->data));
      g_list_free(kids);
@@ -430,9 +430,9 @@ Last-Update: 2026-12-08
      g_ptr_array_free(g_order, TRUE);
      g_ptr_array_free(g_apps, TRUE);
      load_apps();
---- a/panel/src/cocon-panel.c	2026-12-08 21:37:24.701010201 +0530
-+++ b/panel/src/cocon-panel.c	2026-12-08 23:24:07.296809925 +0530
-@@ -78,6 +78,7 @@
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -78,6 +78,7 @@ typedef struct {
      gboolean  weeks;         /* week numbers in the calendar */
      gboolean  clock_right;   /* clock at the right end, else centered */
      gboolean  titles;        /* window titles, else icons only */
@@ -440,7 +440,7 @@ Last-Update: 2026-12-08
      gboolean  all_desktops;  /* list windows of every desktop */
      gboolean  notify_enabled; /* own org.freedesktop.Notifications */
      int       notify_timeout; /* seconds, popups without their own */
-@@ -156,18 +157,22 @@
+@@ -156,18 +157,22 @@ static char *user_conf(void) {
  
  /* [panel] key from the user's panel.conf, else from SYS_CONF: the
   * look keys hold even when the user's file was written before them */
@@ -466,7 +466,7 @@ Last-Update: 2026-12-08
  static void config_load(void) {
      GKeyFile *kf = g_key_file_new();
      char *path = user_conf();
-@@ -189,6 +194,10 @@
+@@ -189,6 +194,10 @@ static void config_load(void) {
      }
      g_cfg.titles = kf_bool(kf, "windows", "titles", TRUE);
      g_cfg.all_desktops = kf_bool(kf, "windows", "all-desktops", FALSE);
@@ -477,7 +477,7 @@ Last-Update: 2026-12-08
      g_cfg.notify_enabled = kf_bool(kf, "notify", "enabled", TRUE);
      g_cfg.notify_timeout = CLAMP(kf_int(kf, "notify", "timeout", 5), 1, 60);
      char *style = panel_key(kf, "style");
-@@ -3411,6 +3420,10 @@
+@@ -3411,6 +3420,10 @@ static void panel_build(int i, GdkMonitor *mon) {
       * is also its minimum, the buttons would no longer shrink. */
      gtk_box_set_homogeneous(GTK_BOX(p->tasks), TRUE);
      gtk_box_pack_start(GTK_BOX(start), p->tasks, FALSE, FALSE, 0);

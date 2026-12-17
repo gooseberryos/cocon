@@ -16,10 +16,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-08
 ---
-diff -ruN base/dash/README.md cocon-0~hg20261205.r232/dash/README.md
---- a/dash/README.md	2026-12-08 14:04:50.397859602 +0530
-+++ b/dash/README.md	2026-12-08 14:04:54.705859467 +0530
-@@ -48,10 +48,26 @@
+--- a/dash/README.md
++++ b/dash/README.md
+@@ -48,10 +48,26 @@ Binary ~50–100 KB, no tracker, no GNOME daemon, no Python.
  ./src/cocon-dash --hide     # hide
  ./src/cocon-dash --daemon   # background + Super key (default via autostart)
  ./src/cocon-dash --quit     # quit the instance
@@ -48,7 +47,7 @@ diff -ruN base/dash/README.md cocon-0~hg20261205.r232/dash/README.md
  Keys inside the menu: **Super** or **Escape** = close, **Enter** = launch the
  1st result, just type to filter (AND logic over words, case-insensitive,
  matches name + description + exec + keywords). **Right-click** a tile to
-@@ -101,7 +117,7 @@
+@@ -101,7 +117,7 @@ wok receipt builds `po/` and installs the `.mo` files automatically.
  
  1. **Primary method** — `cocon-dash --daemon` (started by
     `/etc/xdg/autostart/cocon-dash-daemon.desktop` at LXDE login) *observes*
@@ -57,9 +56,21 @@ diff -ruN base/dash/README.md cocon-0~hg20261205.r232/dash/README.md
     press** of `Super_L`/`Super_R` (press without any other key + release),
     like GNOME. Nothing is grabbed: Openbox keeps every `W-*` binding, and a
     Super pressed with Ctrl/Alt/Shift held is ignored (Ctrl+Super belongs to
-diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash.c
---- a/dash/src/cocon-dash.c	2026-12-08 14:04:50.413859601 +0530
-+++ b/dash/src/cocon-dash.c	2026-12-08 15:19:49.621718864 +0530
+--- a/dash/src/Makefile
++++ b/dash/src/Makefile
+@@ -7,8 +7,8 @@
+ 
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+-CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst)
+-LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst) -lpthread
++CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib)
++LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib) -lpthread
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
 @@ -7,6 +7,9 @@
   *   press/release toggles the menu (like GNOME).
   * - Fallback without the daemon: Openbox keybind Super_L -> `cocon-dash --toggle`
@@ -80,7 +91,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  #include <pthread.h>
  #include <string.h>
  #include <stdlib.h>
-@@ -333,6 +339,492 @@
+@@ -334,6 +340,492 @@ static void fav_watch(void) {
      g_object_unref(d);
  }
  
@@ -573,7 +584,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  /* ---------- show / hide / toggle ---------- */
  
  static gboolean show_sync(gpointer u); /* defined with the grid, below */
-@@ -341,6 +833,37 @@
+@@ -342,6 +834,37 @@ static void reload_apps(void);
  static void dash_hide(void) {
      if (g_win && gtk_widget_is_visible(g_win))
          gtk_widget_hide(g_win);
@@ -611,7 +622,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  }
  
  /* The window takes the size of the monitor under the pointer before it
-@@ -348,21 +871,13 @@
+@@ -349,21 +872,13 @@ static void dash_hide(void) {
   * the grid out at the last or default size (800x600: fewer columns),
   * paints it, and the tiles jump once Openbox has made it fullscreen. */
  static void size_to_monitor(void) {
@@ -635,7 +646,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      /* GNOME-style search reset on every open */
      if (g_apps_dirty) { reload_apps(); refilter(); }
      if (g_search) gtk_entry_set_text(GTK_ENTRY(g_search), "");
-@@ -382,15 +897,47 @@
+@@ -383,15 +898,47 @@ static void dash_show(void) {
      if (g_search) gtk_widget_grab_focus(g_search);
  }
  
@@ -686,7 +697,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      return G_SOURCE_REMOVE;
  }
  
-@@ -671,7 +1218,10 @@
+@@ -672,7 +1219,10 @@ static void refilter(void) {
  }
  
  static void on_search_changed(GtkSearchEntry *e, gpointer u) {
@@ -698,7 +709,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      refilter();
  }
  
-@@ -753,7 +1303,7 @@
+@@ -754,7 +1304,7 @@ static gboolean on_win_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
       * (its XRecord observer already handles the release; with no grab the
       * focused window sees the same press and would toggle twice) */
      if (!g_daemon && (e->keyval == GDK_KEY_Super_L || e->keyval == GDK_KEY_Super_R)) {
@@ -707,7 +718,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
          return TRUE;
      }
      return FALSE;
-@@ -963,15 +1513,17 @@
+@@ -964,15 +1514,17 @@ static gboolean dash_theme_css(gpointer data) {
      int br = bg.red * 255, bgr = bg.green * 255, bb = bg.blue * 255;
      int r = fg.red * 255, g = fg.green * 255, b = fg.blue * 255;
      char *css = g_strdup_printf(
@@ -728,7 +739,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
      g_free(css);
      return G_SOURCE_REMOVE;
-@@ -983,6 +1535,29 @@
+@@ -984,6 +1536,29 @@ static void on_theme_changed(GObject *o, GParamSpec *p, gpointer data) {
      g_idle_add(dash_theme_css, NULL);
  }
  
@@ -758,7 +769,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  static void build_ui(void) {
      g_win = gtk_application_window_new(g_app);
      gtk_window_set_title(GTK_WINDOW(g_win), "Cocon Dash");
-@@ -998,6 +1573,7 @@
+@@ -999,6 +1574,7 @@ static void build_ui(void) {
      gtk_window_set_type_hint(GTK_WINDOW(g_win), GDK_WINDOW_TYPE_HINT_NORMAL);
      gtk_window_set_default_size(GTK_WINDOW(g_win), 800, 600);
      gtk_window_fullscreen(GTK_WINDOW(g_win));
@@ -766,7 +777,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  
      /* GNOME-overview style, lightweight (embedded CSS); the colors are in
       * dash_theme_css() */
-@@ -1015,7 +1591,28 @@
+@@ -1016,7 +1592,28 @@ static void build_ui(void) {
          "#cocon-dash button.pkg-search { border-radius: 8px; padding: 8px 16px; }"
          "#cocon-dash button.pkg-search label { font-size: 14px; }"
          "#cocon-dash .hint { color: #888; font-size: 11px; }"
@@ -796,7 +807,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
          GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
      gtk_widget_set_name(g_win, "cocon-dash");
-@@ -1061,8 +1658,39 @@
+@@ -1062,8 +1659,39 @@ static void build_ui(void) {
      g_signal_connect(g_search, "activate", G_CALLBACK(on_search_activate), NULL);
      g_signal_connect(g_search, "key-press-event", G_CALLBACK(on_search_key), NULL);
  
@@ -837,7 +848,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  
      /* category sidebar */
      g_sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-@@ -1135,10 +1763,10 @@
+@@ -1136,10 +1764,10 @@ static void build_ui(void) {
      g_count = gtk_label_new("");
      gtk_style_context_add_class(gtk_widget_get_style_context(g_count), "count");
      gtk_box_pack_start(GTK_BOX(bottom), g_count, FALSE, FALSE, 0);
@@ -851,7 +862,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
  
      /* Esc/Super close; no hide-on-focus-out (deliberate: with the
       * Super hotkey + fullscreen it would flicker). */
-@@ -1287,7 +1915,7 @@
+@@ -1288,7 +1916,7 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
      (void)u;
      int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
      gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
@@ -860,7 +871,7 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      for (int i = 1; i < argc; i++) {
          if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
          else if (!strcmp(argv[i], "--show")) do_show = TRUE;
-@@ -1296,12 +1924,15 @@
+@@ -1297,12 +1925,15 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
          else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
          /* touchpad swipes from cocon-gestures */
          else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
@@ -878,17 +889,3 @@ diff -ruN base/dash/src/cocon-dash.c cocon-0~hg20261205.r232/dash/src/cocon-dash
      else if (do_toggle) dash_toggle();
      else g_application_activate(app);
      return 0;
-diff -ruN base/dash/src/Makefile cocon-0~hg20261205.r232/dash/src/Makefile
---- a/dash/src/Makefile	2026-12-05 16:33:27.000000000 +0530
-+++ b/dash/src/Makefile	2026-12-08 14:04:54.705859467 +0530
-@@ -7,8 +7,8 @@
- 
- CC      ?= gcc
- CFLAGS  ?= -O2 -Wall -Wextra
--CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst)
--LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst) -lpthread
-+CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib)
-+LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib) -lpthread
- 
- PREFIX  ?= /usr
- BINDIR  ?= $(PREFIX)/bin

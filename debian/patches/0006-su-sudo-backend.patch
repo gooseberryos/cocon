@@ -8,8 +8,8 @@ Description: cocon-su: use sudo when doas is missing or refuses
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- d/su/src/cocon-su.c	2026-12-05 16:33:27.000000000 +0530
-+++ e/su/src/cocon-su.c	2026-12-07 09:23:23.007882479 +0530
+--- a/su/src/cocon-su.c
++++ b/su/src/cocon-su.c
 @@ -5,7 +5,8 @@
   *   and the tty, new for each run), or none for `nopass` rules
   *   (cocon-ctrl-helper).
@@ -29,7 +29,7 @@ Last-Update: 2026-12-07
  enum { R_DONE, R_AUTHFAIL, R_DENIED, R_CANCEL };
  
  static gboolean g_gtk;
-@@ -210,15 +211,15 @@
+@@ -210,15 +211,15 @@ static void ui_build(int bk, char **cmd) {
      g_free(args);
      g_free(prog);
  
@@ -48,7 +48,7 @@ Last-Update: 2026-12-07
              ? g_markup_printf_escaped(_("Live system: the password is <b>%s</b>."),
                                        g_get_user_name())
              : g_markup_printf_escaped(_("Live system: the root password is <b>%s</b>."),
-@@ -239,7 +240,7 @@
+@@ -239,7 +240,7 @@ static void ui_build(int bk, char **cmd) {
      ui.entry = gtk_entry_new();
      gtk_entry_set_visibility(GTK_ENTRY(ui.entry), FALSE);
      gtk_entry_set_input_purpose(GTK_ENTRY(ui.entry), GTK_INPUT_PURPOSE_PASSWORD);
@@ -57,7 +57,7 @@ Last-Update: 2026-12-07
          m = g_strdup_printf(_("Password of %s"), g_get_user_name());
          gtk_entry_set_placeholder_text(GTK_ENTRY(ui.entry), m);
          g_free(m);
-@@ -316,8 +317,15 @@
+@@ -316,8 +317,15 @@ static char **backend_argv(int bk, char **cmd) {
       * rules match it). */
      gboolean mk = g_getenv("WAYLAND_DISPLAY") &&
          !g_file_test(ROOT_RUNDIR, G_FILE_TEST_IS_DIR);
@@ -75,7 +75,7 @@ Last-Update: 2026-12-07
          g_ptr_array_add(a, g_strdup("--"));
          if (mk) {
              g_ptr_array_add(a, g_strdup("/bin/sh"));
-@@ -449,6 +457,13 @@
+@@ -449,6 +457,13 @@ static int run(int bk, char **cmd, const char *err) {
                  else if (tail->len < 256)
                      g_string_append_c(tail, buf[i]);
              }
@@ -89,7 +89,7 @@ Last-Update: 2026-12-07
              if (!asked && is_prompt(tail->str)) {
                  asked = TRUE;
                  g_string_truncate(tail, 0);
-@@ -496,6 +511,9 @@
+@@ -496,6 +511,9 @@ static int run(int bk, char **cmd, const char *err) {
          else if (code == 1 && !asked && !streamed && bk == BK_DOAS
                  && strstr(log->str, "doas: "))
              res = R_DENIED;     /* not permitted, no or bad doas.conf */
@@ -99,8 +99,8 @@ Last-Update: 2026-12-07
          else if (!asked && !streamed)
              out(pre->str, pre->len);
      }
-@@ -537,24 +555,33 @@
-     sigaction(SIGHUP, &sa, NULL);
+@@ -572,24 +590,33 @@ int main(int argc, char **argv) {
+     root_theme();
  
      char *doas = g_find_program_in_path("doas");
 -    int bk = doas ? BK_DOAS : BK_SU;

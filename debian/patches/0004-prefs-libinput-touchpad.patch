@@ -11,9 +11,9 @@ Description: Support libinput touchpads in the input preferences
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- b/prefs/src/cocon-prefs.c	2026-12-07 09:09:18.079908909 +0530
-+++ c/prefs/src/cocon-prefs.c	2026-12-07 09:09:54.455907771 +0530
-@@ -1326,27 +1326,120 @@
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -1326,27 +1326,120 @@ static int syn_get(const char *name) {
      return v;
  }
  

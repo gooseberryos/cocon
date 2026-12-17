@@ -21,10 +21,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-08
 ---
-diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
---- a/ctrl/src/cocon-ctrl.c	2026-12-08 14:04:50.409859602 +0530
-+++ b/ctrl/src/cocon-ctrl.c	2026-12-08 20:25:59.345144249 +0530
-@@ -367,10 +367,103 @@
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -367,10 +367,103 @@ typedef struct {
      int qual, qual_max;         /* -1 if unknown */
  } WifiInfo;
  
@@ -128,7 +127,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
      w.present = wifi_iface(w.iface, sizeof w.iface);
      if (!w.present)
          return w;
-@@ -441,6 +534,10 @@
+@@ -441,6 +534,10 @@ static gboolean wifi_no_network(void) {
  }
  
  static void wifi_set(gboolean on) {
@@ -139,7 +138,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
      char ifn[32];
      if (!wifi_iface(ifn, sizeof ifn))
          return;
-@@ -1730,12 +1827,423 @@
+@@ -1730,12 +1827,423 @@ static void theme_mode_apply(int mode) {
          "; lxpanelctl restart 2>/dev/null || true'");
  }
  
@@ -563,7 +562,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
  }
  
  static void ctrl_position(void) {
-@@ -2037,6 +2545,14 @@
+@@ -2037,6 +2545,14 @@ static void on_wifi_toggled(GObject *sw, GParamSpec *ps, gpointer u) {
      if (g_syncing)
          return;
      gboolean on = gtk_switch_get_active(GTK_SWITCH(sw));
@@ -578,7 +577,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
      if (on && wifi_no_network()) {
          /* Nothing to connect to yet: the list, not a switch that
           * falls back to off */
-@@ -2054,6 +2570,10 @@
+@@ -2054,6 +2570,10 @@ static void on_wifi_toggled(GObject *sw, GParamSpec *ps, gpointer u) {
  static void on_networks_clicked(GtkButton *b, gpointer u) {
      (void)b;
      (void)u;
@@ -589,7 +588,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
      /* trame-gui only changes settings as root, like its menu entry */
      char *cmd = g_strdup_printf("%s trame-gui wifi", su_cmd());
      run_async(cmd);
-@@ -2406,6 +2926,9 @@
+@@ -2406,6 +2926,9 @@ static void build_ui(void) {
          "#cocon-ctrl button.sess { padding: 8px; }"
          "#cocon-ctrl button.rowbtn { padding: 0; border-width: 0; min-width: 0; min-height: 0; }"
          "#cocon-ctrl button.power { color: @error_color; }"
@@ -599,7 +598,7 @@ diff -ruN base/ctrl/src/cocon-ctrl.c cur/ctrl/src/cocon-ctrl.c
          /* ALSA control selector: flat, reads like the value next to it */
          "#cocon-ctrl combobox.ctlsel button { background: none; border: none; "
          "box-shadow: none; padding: 0 2px; min-height: 0; "
-@@ -2446,6 +2969,7 @@
+@@ -2446,6 +2969,7 @@ static void build_ui(void) {
      g_wifi_row = setting_row("cocon-wifi", _("Wi-Fi"), &g_wifi_sub,
          NULL, wifi_box);
      gtk_box_pack_start(GTK_BOX(vbox), g_wifi_row, FALSE, FALSE, 0);

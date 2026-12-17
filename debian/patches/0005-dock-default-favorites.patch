@@ -14,9 +14,9 @@ Description: Default dock favorites for Debian: files, terminal, browser, trash
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- c/dash/src/cocon-dash.c	2026-12-07 09:09:18.075908909 +0530
-+++ d/dash/src/cocon-dash.c	2026-12-07 10:33:46.107750378 +0530
-@@ -168,6 +168,52 @@
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -169,6 +169,52 @@ static char *fav_path(void) {
      return g_build_filename(g_get_user_config_dir(), "cocon", "favorites", NULL);
  }
  
@@ -69,7 +69,7 @@ Last-Update: 2026-12-07
  /* Reload the set from the user file, else /etc/xdg/cocon/favorites (the
   * flavor's or the admin's, no package ships it), else the package default
   * /usr/share/cocon/favorites (cocon-dock). None = built-in defaults. */
-@@ -208,10 +254,10 @@
+@@ -209,10 +255,10 @@ static void fav_reload(void) {
          g_strstrip(lines[i]);
          if (!lines[i][0] || lines[i][0] == '#') continue;
          char *base = g_path_get_basename(lines[i]);
@@ -84,8 +84,8 @@ Last-Update: 2026-12-07
      }
      g_strfreev(lines);
  }
---- c/dock/data/favorites	2026-12-07 09:09:18.079908909 +0530
-+++ d/dock/data/favorites	2026-12-07 10:00:33.819812698 +0530
+--- a/dock/data/favorites
++++ b/dock/data/favorites
 @@ -1,13 +1,14 @@
  # Package default favorites for cocon-dock and cocon-dash: one desktop-id
 -# per line, top = leftmost. Apps not installed are not shown: both
@@ -108,9 +108,9 @@ Last-Update: 2026-12-07
 +x-cocon-terminal.desktop
 +x-cocon-web-browser.desktop
 +cocon-trash.desktop
---- c/dock/src/cocon-dock.c	2026-12-07 09:09:18.075908909 +0530
-+++ d/dock/src/cocon-dock.c	2026-12-07 10:33:46.107750378 +0530
-@@ -105,6 +105,52 @@
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -105,6 +105,52 @@ static char *conf_path(void) {
      return g_build_filename(g_get_user_config_dir(), "cocon", "dock.conf", NULL);
  }
  
@@ -163,7 +163,7 @@ Last-Update: 2026-12-07
  /* Ordered desktop-ids (dedup, "#" comments + blanks skipped) from the user
   * file, else /etc/xdg/cocon/favorites (the flavor's or the admin's, no
   * package ships it: updates never overwrite it), else the package default
-@@ -137,6 +183,10 @@
+@@ -137,6 +183,10 @@ static GPtrArray *favorites_read_ids(void) {
          if (!lines[i][0] || lines[i][0] == '#') continue;
          char *base = g_path_get_basename(lines[i]); /* tolerate full paths */
          if (!g_str_has_suffix(base, ".desktop")) { g_free(base); continue; }
@@ -174,8 +174,8 @@ Last-Update: 2026-12-07
          if (!g_hash_table_contains(seen, base)) {
              g_hash_table_add(seen, g_strdup(base));
              g_ptr_array_add(ids, base);
---- c/files/data/cocon-terminal.desktop	1970-01-01 05:30:00.000000000 +0530
-+++ d/files/data/cocon-terminal.desktop	2026-12-07 10:00:33.819812698 +0530
+--- /dev/null
++++ b/files/data/cocon-terminal.desktop
 @@ -0,0 +1,14 @@
 +[Desktop Entry]
 +Type=Application
@@ -191,8 +191,8 @@ Last-Update: 2026-12-07
 +Keywords=shell;prompt;command;commandline;
 +OnlyShowIn=Cocon;
 +StartupNotify=true
---- c/files/data/cocon-trash.desktop	1970-01-01 05:30:00.000000000 +0530
-+++ d/files/data/cocon-trash.desktop	2026-12-07 09:22:42.559883744 +0530
+--- /dev/null
++++ b/files/data/cocon-trash.desktop
 @@ -0,0 +1,13 @@
 +[Desktop Entry]
 +Type=Application
@@ -207,9 +207,9 @@ Last-Update: 2026-12-07
 +Categories=Utility;
 +OnlyShowIn=Cocon;
 +StartupNotify=true
---- c/files/src/Makefile	2026-12-05 16:33:27.000000000 +0530
-+++ d/files/src/Makefile	2026-12-07 10:00:33.823812698 +0530
-@@ -30,6 +30,8 @@
+--- a/files/src/Makefile
++++ b/files/src/Makefile
+@@ -30,6 +30,8 @@ clean:
  install: cocon-files
  	install -Dm755 cocon-files $(DESTDIR)$(BINDIR)/cocon-files
  	install -Dm644 ../data/cocon-files.desktop $(DESTDIR)$(DATADIR)/applications/cocon-files.desktop
@@ -218,7 +218,7 @@ Last-Update: 2026-12-07
  	install -Dm644 ../data/cocon-files-desktop.desktop $(DESTDIR)/etc/xdg/autostart/cocon-files-desktop.desktop
  	install -Dm644 ../data/icons/hicolor/scalable/apps/cocon-files.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/cocon-files.svg
  	for s in 22 24 32 48; do \
-@@ -39,6 +41,8 @@
+@@ -39,6 +41,8 @@ install: cocon-files
  uninstall:
  	rm -f $(DESTDIR)$(BINDIR)/cocon-files \
  		$(DESTDIR)$(DATADIR)/applications/cocon-files.desktop \

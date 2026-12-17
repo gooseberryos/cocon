@@ -15,10 +15,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-08
 ---
-diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
---- a/session/src/cocon-session.c	2026-12-08 14:04:50.389859602 +0530
-+++ b/session/src/cocon-session.c	2026-12-08 21:44:04.864997684 +0530
-@@ -163,6 +163,7 @@
+--- a/session/src/cocon-session.c
++++ b/session/src/cocon-session.c
+@@ -163,6 +163,7 @@ static Child *child_add(const char *name, const char *cmd, int respawn, int is_w
  
  static char wm_cmd[256] = "openbox";
  static char comp_cmd[256] = "";   /* compositor, empty or "none": none */
@@ -26,7 +25,7 @@ diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
  
  static void conf_read(const char *path) {
  	FILE *f = fopen(path, "r");
-@@ -179,6 +180,8 @@
+@@ -179,6 +180,8 @@ static void conf_read(const char *path) {
  			snprintf(wm_cmd, sizeof wm_cmd, "%s", v);
  		else if (!strcmp(k, "compositor"))
  			snprintf(comp_cmd, sizeof comp_cmd, "%s", v);
@@ -35,7 +34,7 @@ diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
  	}
  	fclose(f);
  }
-@@ -545,6 +548,38 @@
+@@ -545,6 +548,38 @@ static Window check_prop(Window w) {
  /* EWMH: the root property names a window that names itself. A dead WM
   * leaves the root property behind when X is not reset: its window is
   * gone (BadWindow, ignored by x_error) and the check fails. */
@@ -74,7 +73,7 @@ diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
  static int wm_running(void) {
  	Window w = check_prop(DefaultRootWindow(dpy));
  	if (w == None)
-@@ -558,6 +593,7 @@
+@@ -558,6 +593,7 @@ static int wm_running(void) {
   * compositor holds the _NET_WM_CM_Sn selection, COMP_WAIT_MS at most:
   * GTK applications choose an alpha visual once, when they start. */
  static void session_apps(void) {
@@ -82,7 +81,7 @@ diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
  	char sel[32];
  	int scr = DefaultScreen(dpy);
  	snprintf(sel, sizeof sel, "_NET_WM_CM_S%d", scr);
-@@ -799,6 +835,8 @@
+@@ -799,6 +835,8 @@ int main(int argc, char **argv) {
  	XSetIOErrorHandler(x_io_error);
  	XSetErrorHandler(x_error);
  	a_wm_check = XInternAtom(dpy, "_NET_SUPPORTING_WM_CHECK", False);
@@ -91,7 +90,7 @@ diff -ruN base/session/src/cocon-session.c cur/session/src/cocon-session.c
  	XSelectInput(dpy, DefaultRootWindow(dpy), PropertyChangeMask);
  
  	/* XSETTINGS from settings.ini, followed with inotify */
-@@ -863,6 +901,9 @@
+@@ -863,6 +901,9 @@ int main(int argc, char **argv) {
  					&& wm_deadline && wm_running()) {
  				wm_deadline = 0;
  				session_apps();

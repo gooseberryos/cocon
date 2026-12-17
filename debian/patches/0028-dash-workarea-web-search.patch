@@ -10,9 +10,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-09
 ---
---- a/dash/src/cocon-dash.c	2026-12-09 05:43:13.908098399 +0530
-+++ b/dash/src/cocon-dash.c	2026-12-09 13:15:43.099249158 +0530
-@@ -59,6 +59,8 @@
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -59,6 +59,8 @@ static void sel_clear(void);  /* keyboard selection in the app grid */
  static GtkWidget *g_pkg_search = NULL; /* "Search in packages" (empty grid) */
  static GtkWidget *g_pkg_label = NULL;  /* its label */
  static GAppInfo *g_pkg_info = NULL;  /* spk-gui.desktop, NULL = not installed */
@@ -21,7 +21,7 @@ Last-Update: 2026-12-09
  static GPtrArray *g_apps;            /* CoconApp* */
  static gboolean g_apps_dirty = FALSE; /* installed apps changed, reload on show */
  static char *g_cat = NULL;           /* active category, NULL = All */
-@@ -638,13 +640,28 @@
+@@ -639,13 +641,28 @@ static void monitor_geom(GdkRectangle *g) {
      else { g->x = g->y = 0; g->width = 1280; g->height = 800; }
  }
  
@@ -52,7 +52,7 @@ Last-Update: 2026-12-09
      if (n < 1) n = 1;
      int bw = 0, bh = 0;
      for (int cols = 1; cols <= n; cols++) {
-@@ -658,7 +675,7 @@
+@@ -659,7 +676,7 @@ static void overview_layout(int n) {
      }
      if (!bw) { bw = 240; bh = 150; }
      /* one or two windows should not take the whole screen */
@@ -61,7 +61,7 @@ Last-Update: 2026-12-09
      if (bw > maxw) { bh = bh * maxw / bw; bw = maxw; }
      g_thumb_w = bw;
      g_thumb_h = bh;
-@@ -871,9 +888,13 @@
+@@ -872,9 +889,13 @@ static void set_page(const char *name) {
   * is shown, so its first layout is the fullscreen one. Otherwise GTK lays
   * the grid out at the last or default size (800x600: fewer columns),
   * paints it, and the tiles jump once Openbox has made it fullscreen. */
@@ -76,7 +76,7 @@ Last-Update: 2026-12-09
      gtk_window_move(GTK_WINDOW(g_win), g.x, g.y);
      gtk_window_resize(GTK_WINDOW(g_win), g.width, g.height);
  }
-@@ -883,8 +904,9 @@
+@@ -884,8 +905,9 @@ static void dash_present(void) {
      if (g_apps_dirty) { reload_apps(); refilter(); }
      if (g_search) gtk_entry_set_text(GTK_ENTRY(g_search), "");
      if (!gtk_widget_is_visible(g_win)) {
@@ -87,7 +87,7 @@ Last-Update: 2026-12-09
          /* show allocates at the monitor size: set the columns now, before
           * the first frame is drawn (not inside size-allocate, see
           * sync_cols) */
-@@ -1019,6 +1041,23 @@
+@@ -1020,6 +1042,23 @@ static char *pkg_term(void) {
      return g_strstrip(g_strdup(q));
  }
  
@@ -111,7 +111,7 @@ Last-Update: 2026-12-09
  static void search_packages(const char *term) {
      GError *err = NULL;
      char *argv[] = { "spk-gui", (char *)term, NULL };
-@@ -1217,6 +1256,19 @@
+@@ -1218,6 +1257,19 @@ static void refilter(void) {
          }
          g_free(t);
      }
@@ -131,7 +131,7 @@ Last-Update: 2026-12-09
  }
  
  static void on_search_changed(GtkSearchEntry *e, gpointer u) {
-@@ -1234,15 +1286,25 @@
+@@ -1235,15 +1287,25 @@ static void on_pkg_search_clicked(GtkButton *b, gpointer u) {
      g_free(t);
  }
  
@@ -159,7 +159,7 @@ Last-Update: 2026-12-09
          on_pkg_search_clicked(NULL, NULL);
  }
  
-@@ -1636,9 +1698,14 @@
+@@ -1637,9 +1699,14 @@ static gboolean on_win_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
          return FALSE;
      int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
      if (g_ov_wall) {
@@ -176,7 +176,7 @@ Last-Update: 2026-12-09
          gdk_cairo_set_source_pixbuf(cr, g_ov_wall, 0, 0);
          cairo_paint(cr);
          cairo_restore(cr);
-@@ -1659,12 +1726,12 @@
+@@ -1660,12 +1727,12 @@ static void build_ui(void) {
      gtk_window_set_skip_pager_hint(GTK_WINDOW(g_win), TRUE);
      gtk_window_set_keep_above(GTK_WINDOW(g_win), TRUE);
      gtk_window_stick(GTK_WINDOW(g_win));
@@ -192,7 +192,7 @@ Last-Update: 2026-12-09
      g_signal_connect(g_win, "draw", G_CALLBACK(on_win_draw), NULL);
  
      /* GNOME-overview style, lightweight (embedded CSS); the colors are in
-@@ -1848,6 +1915,31 @@
+@@ -1849,6 +1916,31 @@ static void build_ui(void) {
              G_CALLBACK(on_pkg_search_clicked), NULL);
          gtk_box_pack_start(GTK_BOX(gridbox), g_pkg_search, FALSE, FALSE, 0);
      }

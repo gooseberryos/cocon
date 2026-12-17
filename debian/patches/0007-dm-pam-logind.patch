@@ -19,8 +19,8 @@ Description: cocon-dm: PAM, logind sessions and the Debian X session
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- e/dm/data/dm.conf	2026-12-05 16:33:27.000000000 +0530
-+++ f/dm/data/dm.conf	2026-12-07 09:31:14.935867717 +0530
+--- a/dm/data/dm.conf
++++ b/dm/data/dm.conf
 @@ -1,5 +1,6 @@
  # /etc/cocon/dm.conf: Cocon login manager (cocon-dm).
 -# Enable it with LOGIN_MANAGER="cocon-dm" in /etc/rcS.conf.
@@ -29,7 +29,7 @@ Last-Update: 2026-12-07
  
  [dm]
  # X server, display and virtual terminal (vt=0: no vtN argument)
-@@ -17,8 +18,9 @@
+@@ -22,8 +23,9 @@ numlock=
  # Session preselected when no login was remembered yet
  default-session=cocon
  
@@ -41,8 +41,19 @@ Last-Update: 2026-12-07
  
  poweroff=/sbin/poweroff
  reboot=/sbin/reboot
---- e/dm/src/cocon-dm.c	2026-12-05 16:33:27.000000000 +0530
-+++ f/dm/src/cocon-dm.c	2026-12-07 09:34:11.443862196 +0530
+--- a/dm/src/Makefile
++++ b/dm/src/Makefile
+@@ -7,7 +7,7 @@
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+ CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 x11)
+-LIBS    := $(shell pkg-config --libs gtk+-3.0 x11) -lcrypt
++LIBS    := $(shell pkg-config --libs gtk+-3.0 x11) -lcrypt -lpam
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
 @@ -1,8 +1,9 @@
  /* cocon-dm — simple display manager for SliTaz (replaces slim).
   *
@@ -55,7 +66,7 @@ Last-Update: 2026-12-07
   *   The greeter (`--greeter`) is the GTK window on that X server: it only
   *   sends user, session and password over a socket pair and waits for
   *   "ok" or "fail", so it can later run unprivileged.
-@@ -44,6 +45,7 @@
+@@ -46,6 +47,7 @@
  #include <sys/stat.h>
  #include <sys/wait.h>
  #include <linux/vt.h>
@@ -63,7 +74,7 @@ Last-Update: 2026-12-07
  
  #define CONF_FILE   "/etc/cocon/dm.conf"
  #define STATE_DIR   "/var/lib/cocon-dm"
-@@ -52,6 +54,7 @@
+@@ -54,6 +56,7 @@
  #define PID_FILE    "/var/run/cocon-dm.pid"
  #define AUTOLOGGED  "/var/run/cocon-dm.autologged"
  #define LOG_FILE    "/var/log/cocon-dm.log"
@@ -71,7 +82,7 @@ Last-Update: 2026-12-07
  
  /* ---------- config and sessions (shared by both roles) ---------- */
  
-@@ -765,6 +768,87 @@
+@@ -910,6 +913,87 @@ static gboolean check_password(const char *user, const char *pass) {
      return c && !strcmp(c, hash);
  }
  
@@ -159,7 +170,7 @@ Last-Update: 2026-12-07
  /* Live system: / is the initramfs (rootfs or tmpfs), as in cocon-welcome */
  static gboolean is_live(void) {
      char *buf = NULL;
-@@ -839,7 +923,7 @@
+@@ -984,7 +1068,7 @@ static char *run_greeter(char **user, char **sid) {
      while (!action && (cmd = read_line(io))) {
          if (!strcmp(cmd, "login")) {
              char *u = read_line(io), *s = read_line(io), *pw = read_line(io);
@@ -168,7 +179,7 @@ Last-Update: 2026-12-07
                  fputs("ok\n", io);
                  *user = u;
                  *sid = s;
-@@ -870,7 +954,8 @@
+@@ -1015,7 +1099,8 @@ static char *run_greeter(char **user, char **sid) {
  }
  
  /* Child side of a session: become the user and set a clean env. */
@@ -178,7 +189,7 @@ Last-Update: 2026-12-07
      setsid();
      if (initgroups(pw->pw_name, pw->pw_gid) || setgid(pw->pw_gid)
          || setuid(pw->pw_uid)) {
-@@ -891,6 +976,9 @@
+@@ -1036,6 +1121,9 @@ static void become_user(struct passwd *pw, Session *s, const char *rundir) {
      char vt[8];
      g_snprintf(vt, sizeof vt, "%d", conf.vt);
      setenv("XDG_VTNR", vt, 1);
@@ -188,7 +199,7 @@ Last-Update: 2026-12-07
      if (chdir(pw->pw_dir))
          (void)!chdir("/");
      /* session output, like ~/.xsession-errors */
-@@ -916,6 +1004,82 @@
+@@ -1061,6 +1149,82 @@ static char *runtime_dir(struct passwd *pw) {
      return d;
  }
  
@@ -271,7 +282,7 @@ Last-Update: 2026-12-07
  static void session_hook(void) {
      if (conf.session_start)
          g_spawn_command_line_async(conf.session_start, NULL);
-@@ -940,28 +1104,55 @@
+@@ -1085,28 +1249,55 @@ static void wait_session(gboolean with_x) {
      sess_pid = 0;
  }
  
@@ -341,7 +352,7 @@ Last-Update: 2026-12-07
  static void run_wayland(struct passwd *pw, Session *s) {
      char *rundir = runtime_dir(pw);
      char *tty = g_strdup_printf("/dev/tty%d", conf.vt);
-@@ -980,26 +1171,7 @@
+@@ -1125,26 +1316,7 @@ static void run_wayland(struct passwd *pw, Session *s) {
      if (chown(tty, pw->pw_uid, pw->pw_gid))
          logmsg("cannot chown %s", tty);
      session_hook();
@@ -369,7 +380,7 @@ Last-Update: 2026-12-07
      logmsg("wayland session %s for %s, pid %d", s->id, pw->pw_name, sess_pid);
      wait_session(FALSE);
      struct group *gr = getgrnam("tty");
-@@ -1065,7 +1237,14 @@
+@@ -1210,7 +1382,14 @@ static int daemon_main(gboolean background) {
                                           : state_get("session");
              if (!sid)
                  sid = g_strdup(conf.default_session);
@@ -385,7 +396,7 @@ Last-Update: 2026-12-07
          } else {
              action = run_greeter(&user, &sid);
          }
-@@ -1109,6 +1288,7 @@
+@@ -1254,6 +1433,7 @@ static int daemon_main(gboolean background) {
              logmsg("unknown user %s", user);
              stop_x();
          }
@@ -393,14 +404,3 @@ Last-Update: 2026-12-07
          g_free(user);
          g_free(sid);
          g_free(action);
---- e/dm/src/Makefile	2026-12-05 16:33:27.000000000 +0530
-+++ f/dm/src/Makefile	2026-12-07 09:25:37.911878259 +0530
-@@ -7,7 +7,7 @@
- CC      ?= gcc
- CFLAGS  ?= -O2 -Wall -Wextra
- CFLAGS  += $(shell pkg-config --cflags gtk+-3.0)
--LIBS    := $(shell pkg-config --libs gtk+-3.0) -lcrypt
-+LIBS    := $(shell pkg-config --libs gtk+-3.0) -lcrypt -lpam
- 
- PREFIX  ?= /usr
- BINDIR  ?= $(PREFIX)/bin

@@ -1,0 +1,591 @@
+Description: cocon-polkit: polkit authentication agent with the cocon-su look
+ A new tool, cocon-polkit, is the session's polkit agent. It registers
+ for the user's session and shows polkit's password prompts (pkexec,
+ software installs, updates) as cocon-su does: a dark rounded card on the
+ dimmed desktop, keyboard grabbed, Escape cancels, Enter validates. A
+ wrong password is said on the card and asked again; polkitd cancelling
+ the request closes it. pkexec requests read "To run PROGRAM ARGS" like
+ cocon-su; other actions show polkit's message. When the user is not an
+ administrator, the card asks for an administrator's password, with a
+ choice when there are several. Shared strings come from cocon-su's
+ translations. GTK runs without OpenGL (GDK_GL=disable) to stay small.
+ Replaces lxpolkit's plain dialog in the Gooseberry session; started by
+ XDG autostart (X-Cocon-Respawn); the Debian package no longer recommends
+ lxpolkit.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/polkit/data/cocon-polkit.desktop
++++ b/polkit/data/cocon-polkit.desktop
+@@ -0,0 +1,11 @@
++[Desktop Entry]
++Type=Application
++Name=Authentication Agent
++Name[fr]=Agent d'authentification
++Comment=Asks for the administrator password when an application needs it
++Comment[fr]=Demande le mot de passe administrateur quand une application en a besoin
++Icon=dialog-password
++Exec=cocon-polkit
++OnlyShowIn=Cocon;
++NoDisplay=true
++X-Cocon-Respawn=true
+--- a/polkit/src/Makefile
++++ b/polkit/src/Makefile
+@@ -0,0 +1,32 @@
++# Makefile for cocon-polkit, the polkit authentication agent (started by
++# XDG autostart in the Cocon session).
++#
++# Copyright (C) 2026 Niyas C - BSD License
++
++CC      ?= gcc
++CFLAGS  ?= -O2 -Wall -Wextra
++CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 polkit-agent-1)
++LIBS    := $(shell pkg-config --libs gtk+-3.0 polkit-agent-1)
++
++PREFIX  ?= /usr
++BINDIR  ?= $(PREFIX)/bin
++SYSCONFDIR ?= /etc
++
++GETTEXT_PACKAGE ?= cocon-polkit
++LOCALEDIR ?= $(PREFIX)/share/locale
++CFLAGS  += -DGETTEXT_PACKAGE=\"$(GETTEXT_PACKAGE)\" -DLOCALEDIR=\"$(LOCALEDIR)\"
++
++all: cocon-polkit
++
++cocon-polkit: cocon-polkit.c
++	$(CC) $(CFLAGS) -o $@ $< $(LIBS)
++
++clean:
++	rm -f cocon-polkit
++
++install: cocon-polkit
++	install -Dm755 cocon-polkit $(DESTDIR)$(BINDIR)/cocon-polkit
++	install -Dm644 ../data/cocon-polkit.desktop \
++		$(DESTDIR)$(SYSCONFDIR)/xdg/autostart/cocon-polkit.desktop
++
++.PHONY: all clean install
+--- a/polkit/src/cocon-polkit.c
++++ b/polkit/src/cocon-polkit.c
+@@ -0,0 +1,521 @@
++/* cocon-polkit — polkit authentication agent with the cocon-su look.
++ *
++ * - Registers for the user's session (one agent per session, as lxpolkit
++ *   or polkit-gnome) and answers polkitd when a program asks for
++ *   administrator rights through polkit (pkexec, a polkit action).
++ * - The prompt is cocon-su's: a dark rounded card on the dimmed desktop,
++ *   keyboard grabbed while it is up, Escape cancels, Enter validates.
++ * - The password goes from the entry to polkit-agent-helper-1 (through
++ *   libpolkit-agent-1) and is wiped: nothing is stored here.
++ * - A wrong password shows an error on the card and asks again; polkitd
++ *   cancelling the request (the program went away) closes the card.
++ * - Several requests at a time each get their own card.
++ * - Shared strings come from cocon-su's translations (text domain
++ *   cocon-su), so the two prompts read the same in every language.
++ *
++ * Usage: cocon-polkit (started by /etc/xdg/autostart/cocon-polkit.desktop
++ *        in the Cocon session, respawned if it stops)
++ *
++ * Build: see src/Makefile. Runtime deps: gtk+3, polkitd, libpolkit-agent-1.
++ * Copyright (C) 2026 Niyas C - BSD License
++ */
++#define POLKIT_AGENT_I_KNOW_API_IS_SUBJECT_TO_CHANGE
++#include <polkitagent/polkitagent.h>
++#include <gtk/gtk.h>
++#include <glib/gi18n.h>
++#include <locale.h>
++#include <string.h>
++#include <unistd.h>
++#include <pwd.h>
++
++/* the strings cocon-su already has, with its translations */
++#define SU_(s) g_dgettext("cocon-su", s)
++
++/* glibc 2.20 has no explicit_bzero: volatile stores are not optimized out */
++static void wipe(char *s) {
++    volatile char *p = s;
++    while (p && *p)
++        *p++ = 0;
++}
++
++/* ---------- one authentication request ---------- */
++
++typedef struct {
++    GTask *task;
++    char *cookie;
++    GList *users;               /* PolkitUnixUser identities, in order */
++    PolkitIdentity *identity;   /* the one the password is asked for */
++    PolkitAgentSession *session;
++    GCancellable *cancellable;
++    gulong cancel_id;
++    GtkWidget *win, *entry, *err, *ok, *who;
++    guint restart_id;           /* new helper after a failed try */
++    gboolean waiting;           /* password sent, the helper is checking */
++    gboolean done;
++} Auth;
++
++static void auth_start(Auth *a);
++
++/* Forget the helper session; cancel it first when it is still running.
++ * Handlers go first: cancelling may emit "completed" at once. */
++static void session_drop(Auth *a, gboolean cancel) {
++    if (!a->session)
++        return;
++    g_signal_handlers_disconnect_by_data(a->session, a);
++    if (cancel)
++        polkit_agent_session_cancel(a->session);
++    g_object_unref(a->session);
++    a->session = NULL;
++}
++
++/* End the request: OK (err NULL) or failed/cancelled */
++static void auth_finish(Auth *a, GError *err) {
++    if (a->done)
++        return;
++    a->done = TRUE;
++    session_drop(a, err != NULL);
++    if (a->restart_id)
++        g_source_remove(a->restart_id);
++    if (a->cancellable && a->cancel_id)
++        g_signal_handler_disconnect(a->cancellable, a->cancel_id);
++    if (a->win) {
++        gdk_seat_ungrab(gdk_display_get_default_seat(gdk_display_get_default()));
++        gtk_widget_destroy(a->win);
++    }
++    if (err)
++        g_task_return_error(a->task, err);
++    else
++        g_task_return_boolean(a->task, TRUE);
++    g_object_unref(a->task);
++    g_clear_object(&a->cancellable);
++    g_list_free_full(a->users, g_object_unref);
++    g_free(a->cookie);
++    g_free(a);
++}
++
++static void auth_cancel(Auth *a) {
++    auth_finish(a, g_error_new(POLKIT_ERROR, POLKIT_ERROR_CANCELLED,
++        "Authentication dialog was dismissed by the user"));
++}
++
++static void show_message(Auth *a, const char *text, gboolean error) {
++    char *m = error
++        ? g_markup_printf_escaped("<span foreground=\"#ef5b43\"><b>%s</b></span>", text)
++        : g_markup_printf_escaped("%s", text);
++    gtk_label_set_markup(GTK_LABEL(a->err), m);
++    gtk_widget_show(a->err);
++    g_free(m);
++}
++
++/* ---------- the card ---------- */
++
++static gboolean ui_grab(gpointer u) {
++    GtkWidget *win = u;
++    int tries = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), "grab-tries"));
++    GdkWindow *gw = gtk_widget_get_window(win);
++    GdkSeat *seat = gdk_display_get_default_seat(gdk_display_get_default());
++    if (gw && gdk_seat_grab(seat, gw, GDK_SEAT_CAPABILITY_KEYBOARD, TRUE,
++            NULL, NULL, NULL, NULL) == GDK_GRAB_SUCCESS) {
++        g_object_unref(win);
++        return G_SOURCE_REMOVE;
++    }
++    g_object_set_data(G_OBJECT(win), "grab-tries", GINT_TO_POINTER(tries + 1));
++    if (tries + 1 < 20)
++        return G_SOURCE_CONTINUE;
++    g_object_unref(win);
++    return G_SOURCE_REMOVE;
++}
++
++static void ui_send(Auth *a) {
++    if (a->waiting || !a->session)
++        return;
++    char *pw = g_strdup(gtk_entry_get_text(GTK_ENTRY(a->entry)));
++    a->waiting = TRUE;
++    gtk_widget_set_sensitive(a->entry, FALSE);
++    gtk_widget_set_sensitive(a->ok, FALSE);
++    polkit_agent_session_response(a->session, pw);
++    wipe(pw);
++    g_free(pw);
++    gtk_entry_set_text(GTK_ENTRY(a->entry), "");
++}
++
++static void on_ok(GtkWidget *w, gpointer u) {
++    (void)w;
++    ui_send(u);
++}
++
++static void on_cancel(GtkWidget *w, gpointer u) {
++    (void)w;
++    auth_cancel(u);
++}
++
++static gboolean on_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
++    (void)w;
++    if (e->keyval == GDK_KEY_Escape) {
++        auth_cancel(u);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++static GtkWidget *ui_button(const char *label) {
++    GtkWidget *b = gtk_button_new_with_mnemonic(label);
++    gtk_widget_set_size_request(b, 150, 46);
++    return b;
++}
++
++static char *user_name(PolkitIdentity *id) {
++    struct passwd *pw = getpwuid(polkit_unix_user_get_uid(POLKIT_UNIX_USER(id)));
++    return g_strdup(pw ? pw->pw_name : "?");
++}
++
++/* The line under the request: whose password to type */
++static void ui_who(Auth *a) {
++    uid_t uid = polkit_unix_user_get_uid(POLKIT_UNIX_USER(a->identity));
++    char *name = user_name(a->identity), *m;
++    if (uid == getuid())
++        m = g_markup_printf_escaped(SU_("Type the password of <b>your account</b> (%s)."), name);
++    else if (uid == 0)
++        m = g_strdup(SU_("Type the password of the <b>root</b> account "
++            "(system administrator), not yours."));
++    else
++        m = g_markup_printf_escaped(_("Type the password of <b>%s</b>, an administrator."), name);
++    gtk_label_set_markup(GTK_LABEL(a->who), m);
++    g_free(m);
++    g_free(name);
++}
++
++static void on_user(GtkComboBox *c, gpointer u) {
++    Auth *a = u;
++    int i = gtk_combo_box_get_active(c);
++    PolkitIdentity *id = g_list_nth_data(a->users, i < 0 ? 0 : i);
++    if (!id || polkit_identity_equal(id, a->identity))
++        return;
++    a->identity = id;
++    ui_who(a);
++    gtk_widget_hide(a->err);
++    session_drop(a, TRUE);
++    auth_start(a);              /* a new helper for the new user */
++}
++
++/* What is asked: "To run prog args" for pkexec, polkit's message else */
++static char *ui_request(const char *action_id, const char *message,
++                        PolkitDetails *details) {
++    const char *cmd = details ? polkit_details_lookup(details, "command_line") : NULL;
++    char *quoted = NULL;
++    /* polkitd keeps pkexec's details from the agent: the command is in the
++     * message, "...to run `/bin/true' as the super user" (translations
++     * keep the quotes) */
++    if ((!cmd || !*cmd) && message) {
++        const char *o = strchr(message, '`'), *c = o ? strrchr(o, '\'') : NULL;
++        if (o && c && c > o + 1)
++            cmd = quoted = g_strndup(o + 1, c - o - 1);
++    }
++    if (g_strcmp0(action_id, "org.freedesktop.policykit.exec") == 0 && cmd && *cmd) {
++        char **argv = NULL;
++        if (g_shell_parse_argv(cmd, NULL, &argv, NULL) && argv[0]) {
++            char *prog = g_path_get_basename(argv[0]);
++            char *args = g_strjoinv(" ", argv + 1);
++            char *m = g_markup_printf_escaped("%s <b>%s</b> %s", SU_("To run"), prog, args);
++            g_free(prog);
++            g_free(args);
++            g_strfreev(argv);
++            g_free(quoted);
++            return m;
++        }
++        g_strfreev(argv);
++    }
++    g_free(quoted);
++    return g_markup_escape_text(message && *message ? message
++        : _("An application wants to make changes to the system."), -1);
++}
++
++static void ui_build(Auth *a, const char *action_id, const char *message,
++                     PolkitDetails *details) {
++    a->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
++    gtk_widget_set_name(a->win, "cocon-polkit");
++    gtk_window_set_title(GTK_WINDOW(a->win), SU_("Administrator rights"));
++    gtk_window_set_icon_name(GTK_WINDOW(a->win), "dialog-password");
++    gtk_window_set_decorated(GTK_WINDOW(a->win), FALSE);
++    gtk_window_set_keep_above(GTK_WINDOW(a->win), TRUE);
++    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(a->win), TRUE);
++    gtk_window_stick(GTK_WINDOW(a->win));
++    /* the desktop shows dimmed behind the card with a compositor */
++    GdkScreen *scr = gtk_widget_get_screen(a->win);
++    GdkVisual *rgba = gdk_screen_get_rgba_visual(scr);
++    if (rgba && gdk_screen_is_composited(scr))
++        gtk_widget_set_visual(a->win, rgba);
++    /* screen size too: fullscreen needs a window manager */
++    GdkDisplay *dpy = gdk_display_get_default();
++    GdkMonitor *mon = gdk_display_get_primary_monitor(dpy);
++    GdkRectangle g;
++    gdk_monitor_get_geometry(mon ? mon : gdk_display_get_monitor(dpy, 0), &g);
++    gtk_window_set_default_size(GTK_WINDOW(a->win), g.width, g.height);
++    gtk_window_fullscreen(GTK_WINDOW(a->win));
++    g_signal_connect(a->win, "key-press-event", G_CALLBACK(on_key), a);
++    g_signal_connect(a->win, "delete-event", G_CALLBACK(gtk_true), NULL);
++
++    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
++    gtk_widget_set_name(box, "su-card");
++    gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
++    gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
++    gtk_widget_set_size_request(box, 420, -1);
++    gtk_container_add(GTK_CONTAINER(a->win), box);
++
++    GtkWidget *img = gtk_image_new_from_icon_name("dialog-password-symbolic", GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), 48);
++    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
++
++    char *req = ui_request(action_id, message, details);
++    char *m = g_strdup_printf("<span size=\"x-large\"><b>%s</b></span>\n\n%s",
++        SU_("Administrator rights"), req);
++    GtkWidget *l = gtk_label_new(NULL);
++    gtk_label_set_markup(GTK_LABEL(l), m);
++    gtk_label_set_justify(GTK_LABEL(l), GTK_JUSTIFY_CENTER);
++    gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(l), 46);
++    gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
++    g_free(m);
++    g_free(req);
++
++    /* several administrators and the user is not one: choose who types */
++    gboolean self = FALSE;
++    for (GList *i = a->users; i; i = i->next)
++        if ((uid_t)polkit_unix_user_get_uid(i->data) == getuid())
++            self = TRUE;
++    if (!self && a->users && a->users->next) {
++        GtkWidget *c = gtk_combo_box_text_new();
++        for (GList *i = a->users; i; i = i->next) {
++            char *n = user_name(i->data);
++            gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(c), n);
++            g_free(n);
++        }
++        gtk_combo_box_set_active(GTK_COMBO_BOX(c), g_list_index(a->users, a->identity));
++        g_signal_connect(c, "changed", G_CALLBACK(on_user), a);
++        gtk_box_pack_start(GTK_BOX(box), c, FALSE, FALSE, 0);
++    }
++
++    a->who = gtk_label_new(NULL);
++    gtk_label_set_justify(GTK_LABEL(a->who), GTK_JUSTIFY_CENTER);
++    gtk_label_set_line_wrap(GTK_LABEL(a->who), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(a->who), 46);
++    gtk_box_pack_start(GTK_BOX(box), a->who, FALSE, FALSE, 0);
++    ui_who(a);
++
++    a->entry = gtk_entry_new();
++    gtk_entry_set_visibility(GTK_ENTRY(a->entry), FALSE);
++    gtk_entry_set_input_purpose(GTK_ENTRY(a->entry), GTK_INPUT_PURPOSE_PASSWORD);
++    gtk_entry_set_placeholder_text(GTK_ENTRY(a->entry), _("Password"));
++    g_signal_connect_swapped(a->entry, "activate", G_CALLBACK(ui_send), a);
++    gtk_box_pack_start(GTK_BOX(box), a->entry, FALSE, FALSE, 0);
++
++    /* shown with a message only: no empty gap above the buttons */
++    a->err = gtk_label_new(NULL);
++    gtk_label_set_line_wrap(GTK_LABEL(a->err), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(a->err), 46);
++    gtk_label_set_justify(GTK_LABEL(a->err), GTK_JUSTIFY_CENTER);
++    gtk_widget_set_no_show_all(a->err, TRUE);
++    gtk_box_pack_start(GTK_BOX(box), a->err, FALSE, FALSE, 0);
++
++    GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
++    gtk_widget_set_halign(bb, GTK_ALIGN_CENTER);
++    GtkWidget *cancel = ui_button(SU_("_Cancel"));
++    g_signal_connect(cancel, "clicked", G_CALLBACK(on_cancel), a);
++    gtk_box_pack_start(GTK_BOX(bb), cancel, FALSE, FALSE, 0);
++    a->ok = ui_button(SU_("_OK"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(a->ok),
++        GTK_STYLE_CLASS_SUGGESTED_ACTION);
++    g_signal_connect(a->ok, "clicked", G_CALLBACK(on_ok), a);
++    gtk_box_pack_start(GTK_BOX(bb), a->ok, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), bb, FALSE, FALSE, 6);
++    gtk_widget_show_all(box);
++}
++
++static void ui_present(Auth *a) {
++    if (!gtk_widget_get_visible(a->win)) {
++        gtk_widget_show(a->win);
++        g_timeout_add(50, ui_grab, g_object_ref(a->win));
++    }
++    gtk_window_present(GTK_WINDOW(a->win));
++    gtk_widget_grab_focus(a->entry);
++}
++
++/* ---------- the helper session ---------- */
++
++static void on_request(PolkitAgentSession *s, const char *request,
++                       gboolean echo_on, gpointer u) {
++    (void)s;
++    (void)request;              /* "Password: ": the card says it better */
++    Auth *a = u;
++    a->waiting = FALSE;
++    gtk_entry_set_visibility(GTK_ENTRY(a->entry), echo_on);
++    gtk_widget_set_sensitive(a->entry, TRUE);
++    gtk_widget_set_sensitive(a->ok, TRUE);
++    ui_present(a);
++}
++
++static void on_show_error(PolkitAgentSession *s, const char *text, gpointer u) {
++    (void)s;
++    show_message(u, text, TRUE);
++}
++
++static void on_show_info(PolkitAgentSession *s, const char *text, gpointer u) {
++    (void)s;
++    show_message(u, text, FALSE);
++}
++
++static gboolean restart_idle(gpointer u) {
++    Auth *a = u;
++    a->restart_id = 0;
++    auth_start(a);
++    return G_SOURCE_REMOVE;
++}
++
++static void on_completed(PolkitAgentSession *s, gboolean gained, gpointer u) {
++    (void)s;
++    Auth *a = u;
++    if (gained) {
++        auth_finish(a, NULL);
++        return;
++    }
++    /* wrong password (or the helper failed): say it, ask again */
++    show_message(a, _("Sorry, that did not work. Please try again."), TRUE);
++    a->waiting = FALSE;
++    session_drop(a, FALSE);
++    if (!a->restart_id)
++        a->restart_id = g_idle_add(restart_idle, a);
++}
++
++static void auth_start(Auth *a) {
++    session_drop(a, TRUE);
++    a->waiting = FALSE;
++    a->session = polkit_agent_session_new(a->identity, a->cookie);
++    g_signal_connect(a->session, "request", G_CALLBACK(on_request), a);
++    g_signal_connect(a->session, "show-error", G_CALLBACK(on_show_error), a);
++    g_signal_connect(a->session, "show-info", G_CALLBACK(on_show_info), a);
++    g_signal_connect(a->session, "completed", G_CALLBACK(on_completed), a);
++    polkit_agent_session_initiate(a->session);
++}
++
++/* polkitd withdrew the request (the program went away). The listener
++ * runs in the main thread, so this does too. */
++static void on_cancelled(GCancellable *c, gpointer u) {
++    (void)c;
++    auth_finish(u, g_error_new(POLKIT_ERROR, POLKIT_ERROR_CANCELLED,
++        "Authentication request cancelled"));
++}
++
++/* ---------- the listener ---------- */
++
++typedef struct { PolkitAgentListener parent; } CoconListener;
++typedef struct { PolkitAgentListenerClass parent_class; } CoconListenerClass;
++static GType cocon_listener_get_type(void);
++G_DEFINE_TYPE(CoconListener, cocon_listener, POLKIT_AGENT_TYPE_LISTENER)
++
++static void initiate(PolkitAgentListener *l, const gchar *action_id,
++                     const gchar *message, const gchar *icon_name,
++                     PolkitDetails *details, const gchar *cookie,
++                     GList *identities, GCancellable *cancellable,
++                     GAsyncReadyCallback callback, gpointer user_data) {
++    (void)icon_name;
++    Auth *a = g_new0(Auth, 1);
++    a->task = g_task_new(l, cancellable, callback, user_data);
++    a->cookie = g_strdup(cookie);
++    /* polkitd gives users (groups already expanded): keep those */
++    for (GList *i = identities; i; i = i->next)
++        if (POLKIT_IS_UNIX_USER(i->data))
++            a->users = g_list_append(a->users, g_object_ref(i->data));
++    if (!a->users) {
++        a->done = TRUE;
++        g_task_return_new_error(a->task, POLKIT_ERROR, POLKIT_ERROR_FAILED,
++            "No user to authenticate as");
++        g_object_unref(a->task);
++        g_free(a->cookie);
++        g_free(a);
++        return;
++    }
++    /* the user's own account when it is an administrator */
++    a->identity = a->users->data;
++    for (GList *i = a->users; i; i = i->next)
++        if ((uid_t)polkit_unix_user_get_uid(i->data) == getuid())
++            a->identity = i->data;
++    if (cancellable) {
++        a->cancellable = g_object_ref(cancellable);
++        a->cancel_id = g_signal_connect(cancellable, "cancelled",
++            G_CALLBACK(on_cancelled), a);
++    }
++    ui_build(a, action_id, message, details);
++    auth_start(a);
++}
++
++static gboolean initiate_finish(PolkitAgentListener *l, GAsyncResult *res,
++                                GError **error) {
++    (void)l;
++    return g_task_propagate_boolean(G_TASK(res), error);
++}
++
++static void cocon_listener_init(CoconListener *self) {
++    (void)self;
++}
++
++static void cocon_listener_class_init(CoconListenerClass *k) {
++    PolkitAgentListenerClass *lk = POLKIT_AGENT_LISTENER_CLASS(k);
++    lk->initiate_authentication = initiate;
++    lk->initiate_authentication_finish = initiate_finish;
++}
++
++int main(int argc, char **argv) {
++    setlocale(LC_ALL, "");
++    bindtextdomain(GETTEXT_PACKAGE, LOCALEDIR);
++    bindtextdomain("cocon-su", LOCALEDIR);
++    bind_textdomain_codeset(GETTEXT_PACKAGE, "UTF-8");
++    bind_textdomain_codeset("cocon-su", "UTF-8");
++    textdomain(GETTEXT_PACKAGE);
++    /* a resident process: GTK without OpenGL saves ~30 MiB when the X
++     * server offers GLX (libGL and the Mesa driver stay unloaded) */
++    g_setenv("GDK_GL", "disable", FALSE);
++    gtk_init(&argc, &argv);
++
++    GtkCssProvider *css = gtk_css_provider_new();
++    gtk_css_provider_load_from_data(css,
++        "#cocon-polkit { background-color: rgba(0,0,0,0.55); }"
++        "#su-card { background-color: #2e2e32; border-radius: 18px; padding: 28px 32px 26px;"
++        " box-shadow: 0 6px 24px rgba(0,0,0,0.45); }"
++        "#su-card > label { color: #e6e8ed; }"
++        "#su-card image { color: #e6e8ed; }"
++        "#su-card button { padding: 10px 18px; font-size: 13px; border: none;"
++        " border-radius: 999px; background-image: none; box-shadow: none;"
++        " text-shadow: none; background-color: alpha(#ffffff, 0.10); color: #ffffff; }"
++        "#su-card button:hover { background-color: alpha(#ffffff, 0.16); }"
++        "#su-card button.suggested-action { background-color: @theme_selected_bg_color; }"
++        "#su-card button:disabled { opacity: 0.6; }"
++        "#su-card entry { padding: 8px; font-size: 14px; border-radius: 10px;"
++        " background-image: none; background-color: alpha(#ffffff, 0.10); color: #ffffff;"
++        " border-color: alpha(#ffffff, 0.18); box-shadow: none; }"
++        "#su-card entry:focus { border-color: @theme_selected_bg_color; }", -1, NULL);
++    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
++        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++    g_object_unref(css);
++
++    GError *err = NULL;
++    PolkitSubject *subject = polkit_unix_session_new_for_process_sync(getpid(), NULL, &err);
++    if (!subject) {
++        /* exit 0: the session's respawn would not help */
++        g_printerr("cocon-polkit: no session for this process: %s\n", err->message);
++        return 0;
++    }
++    PolkitAgentListener *l = g_object_new(cocon_listener_get_type(), NULL);
++    gpointer handle = polkit_agent_listener_register(l,
++        POLKIT_AGENT_REGISTER_FLAGS_NONE, subject, NULL, NULL, &err);
++    if (!handle) {
++        /* another agent already serves this session (lxpolkit started
++         * first): fine, and not a crash to respawn */
++        g_printerr("cocon-polkit: cannot register: %s\n", err->message);
++        return 0;
++    }
++    gtk_main();
++    polkit_agent_listener_unregister(handle);
++    g_object_unref(l);
++    g_object_unref(subject);
++    return 0;
++}

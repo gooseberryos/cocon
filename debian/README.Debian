@@ -18,8 +18,9 @@ Debian changes
    installed.
  * cocon-dm checks logins with PAM (/etc/pam.d/cocon-dm) and registers
    sessions with systemd-logind.
- * Install lxpolkit (recommended): Openbox has no polkit agent, so
-   pkexec and other admin prompts need one.
+ * cocon-polkit (patch 0034) is the polkit agent of the session: pkexec
+   and other admin prompts show the cocon-su password card. If lxpolkit
+   is installed too, the first agent to start serves the session.
 
 Using cocon-dm as the display manager
 -------------------------------------

@@ -6,9 +6,9 @@ Description: Port cocon-player to the FFmpeg 5.1+ channel layout API
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- a/player/src/cocon-player.c	Sat Dec 05 20:03:27 2026 +0900
-+++ b/player/src/cocon-player.c	Mon Dec 07 08:26:57 2026 +0530
-@@ -463,23 +463,48 @@
+--- a/player/src/cocon-player.c
++++ b/player/src/cocon-player.c
+@@ -504,23 +504,48 @@ static gpointer audio_thread(gpointer data) {
                  continue;
              }
  

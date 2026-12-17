@@ -9,7 +9,44 @@ Description: cocon-gestures: three-finger touchpad swipes
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- a/gestures/README.md
+--- a/dash/README.md
++++ b/dash/README.md
+@@ -48,6 +48,8 @@ Binary ~50–100 KB, no tracker, no GNOME daemon, no Python.
+ ./src/cocon-dash --hide     # hide
+ ./src/cocon-dash --daemon   # background + Super key (default via autostart)
+ ./src/cocon-dash --quit     # quit the instance
++./src/cocon-dash --swipe-up    # touchpad swipe up (cocon-gestures): show
++./src/cocon-dash --swipe-down  # touchpad swipe down (cocon-gestures): hide
+ ```
+ 
+ Keys inside the menu: **Super** or **Escape** = close, **Enter** = launch the
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -1251,17 +1251,21 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
+     (void)u;
+     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
++    gboolean do_swipe_up = FALSE, do_swipe_down = FALSE;
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+         else if (!strcmp(argv[i], "--hide")) do_hide = TRUE;
+         else if (!strcmp(argv[i], "--quit") || !strcmp(argv[i], "-q")) do_quit = TRUE;
+         else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
++        /* touchpad swipes from cocon-gestures */
++        else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
++        else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
+     }
+     g_strfreev(argv);
+     if (do_quit) { g_application_quit(app); return 0; }
+-    if (do_hide) dash_hide();
+-    else if (do_show) dash_show();
++    if (do_hide || do_swipe_down) dash_hide();
++    else if (do_show || do_swipe_up) dash_show();
+     else if (do_toggle) dash_toggle();
+     else g_application_activate(app);
+     return 0;
+--- /dev/null
 +++ b/gestures/README.md
 @@ -0,0 +1,27 @@
 +# cocon-gestures
@@ -39,7 +76,7 @@ Last-Update: 2026-12-07
 +## License
 +
 +BSD (see ../LICENSE).
---- a/gestures/data/cocon-gestures.desktop
+--- /dev/null
 +++ b/gestures/data/cocon-gestures.desktop
 @@ -0,0 +1,11 @@
 +[Desktop Entry]
@@ -53,7 +90,7 @@ Last-Update: 2026-12-07
 +OnlyShowIn=Cocon;
 +NoDisplay=true
 +X-Cocon-Respawn=true
---- a/gestures/src/Makefile
+--- /dev/null
 +++ b/gestures/src/Makefile
 @@ -0,0 +1,27 @@
 +# Makefile for cocon-gestures (see ../README.md).
@@ -83,7 +120,7 @@ Last-Update: 2026-12-07
 +		$(DESTDIR)$(SYSCONFDIR)/xdg/autostart/cocon-gestures.desktop
 +
 +.PHONY: all clean install
---- a/gestures/src/cocon-gestures.c
+--- /dev/null
 +++ b/gestures/src/cocon-gestures.c
 @@ -0,0 +1,138 @@
 +/* cocon-gestures - touchpad swipe gestures for the Cocon session.
@@ -224,40 +261,3 @@ Last-Update: 2026-12-07
 +        XFreeEventData(d, &e.xcookie);
 +    }
 +}
---- a/dash/README.md
-+++ b/dash/README.md
-@@ -48,6 +48,8 @@
- ./src/cocon-dash --hide     # hide
- ./src/cocon-dash --daemon   # background + Super key (default via autostart)
- ./src/cocon-dash --quit     # quit the instance
-+./src/cocon-dash --swipe-up    # touchpad swipe up (cocon-gestures): show
-+./src/cocon-dash --swipe-down  # touchpad swipe down (cocon-gestures): hide
- ```
- 
- Keys inside the menu: **Super** or **Escape** = close, **Enter** = launch the
---- a/dash/src/cocon-dash.c
-+++ b/dash/src/cocon-dash.c
-@@ -1228,17 +1228,21 @@
-     (void)u;
-     int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
-     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
-+    gboolean do_swipe_up = FALSE, do_swipe_down = FALSE;
-     for (int i = 1; i < argc; i++) {
-         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
-         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
-         else if (!strcmp(argv[i], "--hide")) do_hide = TRUE;
-         else if (!strcmp(argv[i], "--quit") || !strcmp(argv[i], "-q")) do_quit = TRUE;
-         else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
-+        /* touchpad swipes from cocon-gestures */
-+        else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
-+        else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
-     }
-     g_strfreev(argv);
-     if (do_quit) { g_application_quit(app); return 0; }
--    if (do_hide) dash_hide();
--    else if (do_show) dash_show();
-+    if (do_hide || do_swipe_down) dash_hide();
-+    else if (do_show || do_swipe_up) dash_show();
-     else if (do_toggle) dash_toggle();
-     else g_application_activate(app);
-     return 0;

@@ -19,7 +19,7 @@ Last-Update: 2026-12-07
 ---
 --- a/dm/src/cocon-dm.c
 +++ b/dm/src/cocon-dm.c
-@@ -610,6 +610,13 @@
+@@ -755,6 +755,13 @@ static int greeter_main(int fd) {
  /* ---------- daemon ---------- */
  
  static pid_t x_pid, sess_pid;
@@ -33,7 +33,7 @@ Last-Update: 2026-12-07
  static volatile sig_atomic_t x_ready;
  static char cookie[33];
  
-@@ -677,7 +684,43 @@
+@@ -822,7 +829,43 @@ static void stop_x(void) {
      x_pid = 0;
  }
  
@@ -77,7 +77,7 @@ Last-Update: 2026-12-07
      unsigned char r[16];
      int fd = open("/dev/urandom", O_RDONLY);
      if (fd < 0 || read(fd, r, sizeof r) != sizeof r) {
-@@ -698,7 +741,11 @@
+@@ -843,7 +886,11 @@ static gboolean start_x(void) {
      GPtrArray *av = g_ptr_array_new();
      g_ptr_array_add(av, conf.xserver);
      g_ptr_array_add(av, conf.display);
@@ -90,7 +90,7 @@ Last-Update: 2026-12-07
      if (vt)
          g_ptr_array_add(av, vt);
      g_ptr_array_add(av, "-auth");
-@@ -707,6 +754,10 @@
+@@ -852,6 +899,10 @@ static gboolean start_x(void) {
       * setxkbmap in .xinitrc, each gave a black screen. Each session gets
       * a fresh server anyway (X restarts at logout). */
      g_ptr_array_add(av, "-noreset");
@@ -101,7 +101,7 @@ Last-Update: 2026-12-07
      char **extra = NULL;
      if (g_shell_parse_argv(conf.xserver_args, NULL, &extra, NULL))
          for (int i = 0; extra[i]; i++)
-@@ -717,6 +768,8 @@
+@@ -862,6 +913,8 @@ static gboolean start_x(void) {
       * started with SIGUSR1 ignored */
      x_ready = 0;
      signal(SIGUSR1, on_usr1);
@@ -110,7 +110,7 @@ Last-Update: 2026-12-07
      x_pid = fork();
      if (x_pid == 0) {
          signal(SIGUSR1, SIG_IGN);
-@@ -738,6 +791,8 @@
+@@ -883,6 +936,8 @@ static gboolean start_x(void) {
          if (waitpid(x_pid, NULL, WNOHANG) == x_pid) {
              logmsg("X server exited at start");
              x_pid = 0;
@@ -119,7 +119,7 @@ Last-Update: 2026-12-07
              return FALSE;
          }
          usleep(100000);
-@@ -745,8 +800,12 @@
+@@ -890,8 +945,12 @@ static gboolean start_x(void) {
      if (!x_ready) {
          logmsg("X server not ready after 15 s");
          stop_x();
@@ -132,7 +132,7 @@ Last-Update: 2026-12-07
      return TRUE;
  }
  
-@@ -974,7 +1033,7 @@
+@@ -1119,7 +1178,7 @@ static void become_user(struct passwd *pw, Session *s, const char *rundir,
      setenv("XDG_SESSION_CLASS", "user", 1);
      setenv("XDG_SEAT", "seat0", 1);
      char vt[8];
@@ -141,7 +141,7 @@ Last-Update: 2026-12-07
      setenv("XDG_VTNR", vt, 1);
      /* PAM's: XDG_SESSION_ID, XDG_RUNTIME_DIR, pam_env settings, LANG */
      for (int i = 0; penv && penv[i]; i++)
-@@ -1031,7 +1090,7 @@
+@@ -1176,7 +1235,7 @@ static pid_t session_worker(struct passwd *pw, Session *s, const char *rundir,
      gboolean opened = FALSE;
      if (pamh) {
          char vt[24];

@@ -6,18 +6,19 @@ Description: Gooseberry polish: quick settings, dock, password, editor, clock
    white and light grey icons apart from the light background.
  - cocon-su: the desktop shows dimmed behind the prompt (a translucent
    window with a compositor, instead of solid black), and the prompt is a
-   dark rounded card with GNOME-like buttons and field.
+   dark rounded card with GNOME-like buttons and field, with even inner
+   space (CSS padding) and no empty error line.
  - cocon-edit: the window title says "Text Editor"; the menu entry's
    description is a plain "Edit text files and code".
  - cocon-panel: [clock] 24h=true gives 24-hour time whatever the locale
    (GNOME's default), read key by key like the look keys.
 Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
-Last-Update: 2026-12-09
+Last-Update: 2026-12-17
 ---
---- a/ctrl/src/cocon-ctrl.c	2026-12-09 16:00:59.146938979 +0530
-+++ b/ctrl/src/cocon-ctrl.c	2026-12-09 16:22:20.150898909 +0530
-@@ -2802,9 +2802,17 @@
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -2802,9 +2802,17 @@ static GtkWidget *app_button(const char
      if (!ai)
          return NULL;
      GtkWidget *b = gtk_button_new_with_label(label);
@@ -36,7 +37,7 @@ Last-Update: 2026-12-09
          gtk_button_set_image(GTK_BUTTON(b), img);
          gtk_button_set_always_show_image(GTK_BUTTON(b), TRUE);
      }
-@@ -3071,6 +3079,8 @@
+@@ -3071,6 +3079,8 @@ static void build_ui(void) {
          "#cocon-ctrl button:disabled, #cocon-ctrl button:disabled label { color: alpha(#ffffff, 0.4); }"
          "#cocon-ctrl button image { color: #ffffff; }"
          "#cocon-ctrl .stat { background: alpha(#ffffff, 0.07); border: none; border-radius: 14px; }"
@@ -45,9 +46,9 @@ Last-Update: 2026-12-09
          "#cocon-ctrl .statname { color: alpha(#ffffff, 0.65); font-size: 11px; }"
          "#cocon-ctrl .statval { color: #ffffff; font-size: 13px; }"
          "#cocon-ctrl button.sess { padding: 8px 12px; }"
---- a/dock/src/cocon-dock.c	2026-12-09 14:27:29.967114437 +0530
-+++ b/dock/src/cocon-dock.c	2026-12-09 16:25:37.350892740 +0530
-@@ -1457,13 +1457,17 @@
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -1457,13 +1457,17 @@ static gboolean dock_theme_css(gpointer
          "#cocon-dock .run-dot { min-width: 4px; min-height: 4px; border-radius: 2px;"
          "  background: rgba(%d,%d,%d,0.85); }"
          "#cocon-dock separator.run-sep { background: rgba(%d,%d,%d,0.22);"
@@ -67,25 +68,26 @@ Last-Update: 2026-12-09
      gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
      g_free(css);
      return G_SOURCE_REMOVE;
---- a/edit/data/cocon-edit.desktop	2026-12-09 14:27:29.971114437 +0530
-+++ b/edit/data/cocon-edit.desktop	2026-12-09 16:24:33.326894743 +0530
-@@ -12,12 +12,7 @@
- GenericName[de]=Texteditor
+--- a/edit/data/cocon-edit.desktop
++++ b/edit/data/cocon-edit.desktop
+@@ -14,13 +14,7 @@ GenericName[de]=Texteditor
+ GenericName[es]=Editor de texto
  GenericName[ko]=텍스트 편집기
  GenericName[tr]=Metin Düzenleyici
 -Comment=Edit text and code, read Markdown, follow files changed by agents
 -Comment[zh_CN]=编辑文本和代码、阅读 Markdown，并跟踪代理修改的文件
 -Comment[fr]=Éditer du texte et du code, lire du Markdown, suivre les fichiers modifiés par des agents
 -Comment[de]=Text und Code bearbeiten, Markdown lesen, von Agenten geänderte Dateien verfolgen
+-Comment[es]=Edite texto y código, lea Markdown y siga los archivos modificados por agentes
 -Comment[ko]=텍스트와 코드를 편집하고 Markdown을 읽으며, 에이전트가 수정하는 파일을 바로 보여 줍니다
 -Comment[tr]=Metin ve kod düzenleyin, Markdown önizleyin, aracılar tarafından değiştirilen dosyaları takip edin
 +Comment=Edit text files and code
  Exec=cocon-edit %F
  Icon=cocon-edit
  Terminal=false
---- a/edit/src/cocon-edit.c	2026-12-09 14:27:29.971114437 +0530
-+++ b/edit/src/cocon-edit.c	2026-12-09 16:24:33.318894743 +0530
-@@ -443,7 +443,7 @@
+--- a/edit/src/cocon-edit.c
++++ b/edit/src/cocon-edit.c
+@@ -446,7 +446,7 @@ static void title_update(void) {
      else
          sub = g_strdup(dir ? dir : "");
      gtk_header_bar_set_subtitle(GTK_HEADER_BAR(g_hb), sub);
@@ -94,7 +96,7 @@ Last-Update: 2026-12-09
      gtk_window_set_title(GTK_WINDOW(g_win), wt);
      g_free(wt);
      g_free(sub);
-@@ -5778,7 +5778,7 @@
+@@ -5828,7 +5828,7 @@ static void win_build(void) {
  
      g_win = gtk_application_window_new(g_app);
      gtk_widget_set_name(g_win, "cocon-edit");
@@ -103,9 +105,9 @@ Last-Update: 2026-12-09
      gtk_window_set_icon_name(GTK_WINDOW(g_win), "cocon-edit");
      gtk_window_set_default_size(GTK_WINDOW(g_win), s_width, s_height);
      g_signal_connect(g_win, "delete-event", G_CALLBACK(on_delete), NULL);
---- a/panel/src/cocon-panel.c	2026-12-09 14:27:30.003114436 +0530
-+++ b/panel/src/cocon-panel.c	2026-12-09 16:29:24.782885626 +0530
-@@ -77,6 +77,7 @@
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -77,6 +77,7 @@ typedef struct {
      char     *format;        /* strftime override, NULL = locale */
      gboolean  weeks;         /* week numbers in the calendar */
      gboolean  clock_right;   /* clock at the right end, else centered */
@@ -113,7 +115,7 @@ Last-Update: 2026-12-09
      gboolean  titles;        /* window titles, else icons only */
      gboolean list;           /* [windows] list=false: no window buttons (a dock lists them) */
      gboolean  all_desktops;  /* list windows of every desktop */
-@@ -186,6 +187,11 @@
+@@ -186,6 +187,11 @@ static void config_load(void) {
      g_cfg.seconds = kf_bool(kf, "clock", "seconds", FALSE);
      g_cfg.weeks = kf_bool(kf, "clock", "weeks", FALSE);
      g_cfg.clock_right = kf_bool(kf, "clock", "right", FALSE);
@@ -125,7 +127,7 @@ Last-Update: 2026-12-09
      g_free(g_cfg.format);
      g_cfg.format = g_key_file_get_string(kf, "clock", "format", NULL);
      if (g_cfg.format) {
-@@ -783,7 +789,7 @@
+@@ -783,7 +789,7 @@ static void clock_update(void) {
          markup = s ? g_markup_escape_text(s, -1) : g_strdup("?");
          g_free(s);
      } else {
@@ -134,7 +136,7 @@ Last-Update: 2026-12-09
          const char *tf = g_cfg.seconds ? (h12 ? "%-l:%M:%S %p" : "%H:%M:%S")
                                         : (h12 ? "%-l:%M %p" : "%H:%M");
          char *t = tfmt(now, tf);
-@@ -1050,7 +1056,7 @@
+@@ -1050,7 +1056,7 @@ static GtkWidget *notif_text(Notif *n, g
      char *head;
      if (with_time) {
          GDateTime *dt = g_date_time_new_from_unix_local(n->time / G_USEC_PER_SEC);
@@ -143,9 +145,9 @@ Last-Update: 2026-12-09
          head = name ? g_strdup_printf("%s  ·  %s", name, t) : g_strdup(t);
          g_free(t);
          g_date_time_unref(dt);
---- a/su/src/cocon-su.c	2026-12-09 14:27:29.995114436 +0530
-+++ b/su/src/cocon-su.c	2026-12-09 16:25:12.482893518 +0530
-@@ -157,11 +157,22 @@
+--- a/su/src/cocon-su.c
++++ b/su/src/cocon-su.c
+@@ -157,11 +157,22 @@ static void ui_build(int bk, char **cmd)
      GtkCssProvider *css = gtk_css_provider_new();
      /* Without a compositor the alpha renders as solid black: fine. */
      gtk_css_provider_load_from_data(css,
@@ -157,7 +159,7 @@ Last-Update: 2026-12-09
 +        "#cocon-su { background-color: rgba(0,0,0,0.55); }"
 +        /* a dark rounded card on the dimmed desktop, as GNOME's password
 +         * dialog; light text whatever the GTK theme */
-+        "#su-card { background-color: #2e2e32; border-radius: 18px;"
++        "#su-card { background-color: #2e2e32; border-radius: 18px; padding: 28px 32px 26px;"
 +        " box-shadow: 0 6px 24px rgba(0,0,0,0.45); }"
 +        "#su-card > label { color: #e6e8ed; }"
 +        "#su-card image { color: #e6e8ed; }"
@@ -173,7 +175,7 @@ Last-Update: 2026-12-09
      gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
          GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
      g_object_unref(css);
-@@ -174,6 +185,12 @@
+@@ -174,6 +185,12 @@ static void ui_build(int bk, char **cmd)
      gtk_window_set_keep_above(GTK_WINDOW(ui.win), TRUE);
      gtk_window_set_skip_taskbar_hint(GTK_WINDOW(ui.win), TRUE);
      gtk_window_stick(GTK_WINDOW(ui.win));
@@ -186,12 +188,14 @@ Last-Update: 2026-12-09
      /* screen size too: fullscreen needs a window manager */
      GdkRectangle g;
      gdk_monitor_get_geometry(gdk_display_get_primary_monitor(gdk_display_get_default())
-@@ -188,11 +205,12 @@
+@@ -188,11 +205,14 @@ static void ui_build(int bk, char **cmd)
      gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
      gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
      gtk_widget_set_size_request(box, 420, -1);
 -    gtk_container_set_border_width(GTK_CONTAINER(box), 36);
-+    gtk_container_set_border_width(GTK_CONTAINER(box), 32);
++    /* the card's inner space is CSS padding: GTK draws the background
++     * inside a container border, so a border would leave the icon and
++     * the field touching the card's edges */
 +    gtk_widget_set_name(box, "su-card");
      gtk_container_add(GTK_CONTAINER(ui.win), box);
  
@@ -202,3 +206,20 @@ Last-Update: 2026-12-09
      gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
  
      /* What runs: the program name, the helper path is noise */
+@@ -251,6 +271,8 @@ static void ui_build(int bk, char **cmd)
+     gtk_box_pack_start(GTK_BOX(box), ui.entry, FALSE, FALSE, 0);
+ 
+     ui.err = gtk_label_new(NULL);
++    /* shown with the first error only: no empty gap above the buttons */
++    gtk_widget_set_no_show_all(ui.err, TRUE);
+     gtk_box_pack_start(GTK_BOX(box), ui.err, FALSE, FALSE, 0);
+ 
+     GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+@@ -285,6 +307,7 @@ static char *ask(int bk, char **cmd, con
+         char *m = g_markup_printf_escaped("<span foreground=\"#ef5b43\"><b>%s</b></span>", err);
+         gtk_label_set_markup(GTK_LABEL(ui.err), m);
+         g_free(m);
++        gtk_widget_show(ui.err);
+     }
+     gtk_widget_show(ui.win);
+     gtk_window_present(GTK_WINDOW(ui.win));

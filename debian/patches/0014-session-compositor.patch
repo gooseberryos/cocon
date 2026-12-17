@@ -14,6 +14,30 @@ Description: Start a compositor before the autostart; read a flavor's session.co
 Forwarded: no
 Last-Update: 2026-12-07
 ---
+--- a/session/README.md
++++ b/session/README.md
+@@ -28,6 +28,7 @@ loop:
+ | Upgrade | `cocon-setup --migrate` and `--fix-openbox` for the home, before anything starts |
+ | XSETTINGS | publishes the keys of `gtk-3.0/settings.ini` (system `/etc/xdg`, then the user's): theme, icons, font, cursor, Xft. inotify follows the user file: a theme change reaches the running applications at once, no reload command |
+ | Window manager | `wm=` of `session.conf` (`~/.config/cocon/session.conf` wins over `/etc/cocon/session.conf`), `openbox` by default, `none` when another program starts it |
++| Compositor | `compositor=` of `session.conf`, none by default: started after the window manager and before the autostart, which waits up to 2 s for it; respawned when it crashes. `/etc/xdg/cocon/session.conf` (a flavor's defaults) sits between the system and the user file |
+ | Autostart | XDG autostart once the window manager is up (3 s at most): `~/.config/autostart` then `$XDG_CONFIG_DIRS/autostart`, a user file hides the system one of the same name; `Hidden`, `OnlyShowIn`/`NotShowIn` (Cocon), `TryExec`, `X-GNOME-Autostart-enabled=false` |
+ | Respawn | an entry with `X-Cocon-Respawn=true` (panel, dock, dash, ctrl, files desktop, lock watch) and the window manager start again after a crash (fatal signal or exit status not 0), 3 times a minute at most. Exit 0 or SIGTERM/KILL/INT/HUP is a choice: `kill` a tool to restart it by hand still works |
+ | End | SIGTERM (`cocon-logout`, `cocon-session --logout`): SIGTERM to every child, 2 s for them to leave, then the session exits and X with it. A clean window manager exit (Openbox "Exit") ends the session too |
+--- a/session/data/session.conf
++++ b/session/data/session.conf
+@@ -1,5 +1,10 @@
+ # /etc/cocon/session.conf - Cocon desktop session (cocon-session).
+-# A user copy in ~/.config/cocon/session.conf wins.
++# A flavor's /etc/xdg/cocon/session.conf, then a user copy in
++# ~/.config/cocon/session.conf win, key by key.
+ 
+ # Window manager, started first. "none" when another program starts it.
+ wm=openbox
++
++# Compositor, started once the window manager is up and before the
++# autostart entries (respawned when it crashes). Empty or "none": none.
++#compositor=picom
 --- a/session/src/cocon-session.c
 +++ b/session/src/cocon-session.c
 @@ -4,7 +4,12 @@
@@ -44,7 +68,7 @@ Last-Update: 2026-12-07
  #define TERM_WAIT_MS 2000   /* children get this long after SIGTERM */
  #define RELOAD_DELAY_MS 200 /* settings.ini written in several steps */
  
-@@ -155,6 +162,7 @@
+@@ -155,6 +162,7 @@ static Child *child_add(const char *name, const char *cmd, int respawn, int is_w
  /* ---------- configuration ---------- */
  
  static char wm_cmd[256] = "openbox";
@@ -52,7 +76,7 @@ Last-Update: 2026-12-07
  
  static void conf_read(const char *path) {
  	FILE *f = fopen(path, "r");
-@@ -169,6 +177,8 @@
+@@ -169,6 +177,8 @@ static void conf_read(const char *path) {
  		char *k = trim(l), *v = trim(eq + 1);
  		if (!strcmp(k, "wm"))
  			snprintf(wm_cmd, sizeof wm_cmd, "%s", v);
@@ -61,7 +85,7 @@ Last-Update: 2026-12-07
  	}
  	fclose(f);
  }
-@@ -543,6 +553,33 @@
+@@ -543,6 +553,33 @@ static int wm_running(void) {
  	return check_prop(w) == w;
  }
  
@@ -95,7 +119,7 @@ Last-Update: 2026-12-07
  /* ---------- signals and main loop ---------- */
  
  static int sig_pipe[2];
-@@ -727,6 +764,7 @@
+@@ -727,6 +764,7 @@ int main(int argc, char **argv) {
  
  	char path[PATH_MAX];
  	conf_read(SYS_CONF);
@@ -103,7 +127,7 @@ Last-Update: 2026-12-07
  	snprintf(path, sizeof path, "%s/cocon/session.conf", config_home());
  	conf_read(path);
  
-@@ -796,7 +834,7 @@
+@@ -796,7 +834,7 @@ int main(int argc, char **argv) {
  		child_add(wm_cmd, cmd, 1, 1);
  		wm_deadline = now_ms() + WM_WAIT_MS;
  	} else {
@@ -112,7 +136,7 @@ Last-Update: 2026-12-07
  	}
  
  	ms_t reload_at = 0;
-@@ -824,7 +862,7 @@
+@@ -824,7 +862,7 @@ int main(int argc, char **argv) {
  			if (ev.type == PropertyNotify && ev.xproperty.atom == a_wm_check
  					&& wm_deadline && wm_running()) {
  				wm_deadline = 0;
@@ -121,7 +145,7 @@ Last-Update: 2026-12-07
  			} else if (ev.type == SelectionClear && ev.xselectionclear.window == xs_win) {
  				msg("XSETTINGS selection taken by another manager");
  				XDestroyWindow(dpy, xs_win);
-@@ -864,7 +902,7 @@
+@@ -864,7 +902,7 @@ int main(int argc, char **argv) {
  			msg("window manager not up after %d ms, starting the autostart",
  				WM_WAIT_MS);
  			wm_deadline = 0;
@@ -130,27 +154,3 @@ Last-Update: 2026-12-07
  		}
  	}
  }
---- a/session/data/session.conf
-+++ b/session/data/session.conf
-@@ -1,5 +1,10 @@
- # /etc/cocon/session.conf - Cocon desktop session (cocon-session).
--# A user copy in ~/.config/cocon/session.conf wins.
-+# A flavor's /etc/xdg/cocon/session.conf, then a user copy in
-+# ~/.config/cocon/session.conf win, key by key.
- 
- # Window manager, started first. "none" when another program starts it.
- wm=openbox
-+
-+# Compositor, started once the window manager is up and before the
-+# autostart entries (respawned when it crashes). Empty or "none": none.
-+#compositor=picom
---- a/session/README.md
-+++ b/session/README.md
-@@ -28,6 +28,7 @@
- | Upgrade | `cocon-setup --migrate` and `--fix-openbox` for the home, before anything starts |
- | XSETTINGS | publishes the keys of `gtk-3.0/settings.ini` (system `/etc/xdg`, then the user's): theme, icons, font, cursor, Xft. inotify follows the user file: a theme change reaches the running applications at once, no reload command |
- | Window manager | `wm=` of `session.conf` (`~/.config/cocon/session.conf` wins over `/etc/cocon/session.conf`), `openbox` by default, `none` when another program starts it |
-+| Compositor | `compositor=` of `session.conf`, none by default: started after the window manager and before the autostart, which waits up to 2 s for it; respawned when it crashes. `/etc/xdg/cocon/session.conf` (a flavor's defaults) sits between the system and the user file |
- | Autostart | XDG autostart once the window manager is up (3 s at most): `~/.config/autostart` then `$XDG_CONFIG_DIRS/autostart`, a user file hides the system one of the same name; `Hidden`, `OnlyShowIn`/`NotShowIn` (Cocon), `TryExec`, `X-GNOME-Autostart-enabled=false` |
- | Respawn | an entry with `X-Cocon-Respawn=true` (panel, dock, dash, ctrl, files desktop, lock watch) and the window manager start again after a crash (fatal signal or exit status not 0), 3 times a minute at most. Exit 0 or SIGTERM/KILL/INT/HUP is a choice: `kill` a tool to restart it by hand still works |
- | End | SIGTERM (`cocon-logout`, `cocon-session --logout`): SIGTERM to every child, 2 s for them to leave, then the session exits and X with it. A clean window manager exit (Openbox "Exit") ends the session too |

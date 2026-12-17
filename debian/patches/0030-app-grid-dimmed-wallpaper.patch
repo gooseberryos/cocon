@@ -22,9 +22,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-09
 ---
---- a/dash/src/cocon-dash.c	2026-12-09 16:00:59.146938979 +0530
-+++ b/dash/src/cocon-dash.c	2026-12-09 16:59:51.682828479 +0530
-@@ -48,6 +48,7 @@
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -48,6 +48,7 @@ typedef struct {
      char       *name;        /* display name */
      char       *comment;     /* description */
      char       *folded;      /* name+comment+keywords+exec, casefolded, for search */
@@ -32,7 +32,7 @@ Last-Update: 2026-12-09
      char       *cats;        /* .desktop Categories=, ";" separated */
      GIcon      *icon;        /* owned ref (may be NULL) */
      GtkWidget  *tile;        /* grid button (detached when filtered out) */
-@@ -131,7 +132,7 @@
+@@ -132,7 +133,7 @@ static void cocon_app_free(CoconApp *a) {
      g_clear_object(&a->info);
      g_clear_object(&a->icon);
      if (a->tile) g_object_unref(a->tile); /* our ref (remove/re-attach) */
@@ -41,7 +41,7 @@ Last-Update: 2026-12-09
      g_free(a);
  }
  
-@@ -161,6 +162,7 @@
+@@ -162,6 +163,7 @@ static void load_apps(void) {
          a->comment = g_strdup(c ? c : "");
          a->cats = g_strdup(g_desktop_app_info_get_categories(dinfo));
          a->folded = build_folded(info, a->cats);
@@ -49,7 +49,7 @@ Last-Update: 2026-12-09
          a->icon = g_app_info_get_icon(info);
          if (a->icon) g_object_ref(a->icon);
          g_ptr_array_add(g_apps, a);
-@@ -359,6 +361,7 @@
+@@ -360,6 +362,7 @@ static guint g_ov_refresh = 0;
  /* thumbnail box, set by overview_layout() from the screen size and the
   * number of windows, so a few windows fill the screen like GNOME's */
  static int g_thumb_w = 360, g_thumb_h = 230;
@@ -57,7 +57,7 @@ Last-Update: 2026-12-09
  #define DESK_W 168   /* desktop previews in the strip */
  
  static Display *xdpy(void) {
-@@ -594,7 +597,14 @@
+@@ -595,7 +598,14 @@ static GtkWidget *make_thumb(Window w) {
      gtk_button_set_relief(GTK_BUTTON(btn), GTK_RELIEF_NONE);
      gtk_widget_set_focus_on_click(btn, FALSE);
      gtk_style_context_add_class(gtk_widget_get_style_context(btn), "thumb");
@@ -73,7 +73,7 @@ Last-Update: 2026-12-09
      GtkWidget *img = pb ? gtk_image_new_from_pixbuf(pb)
                          : gtk_image_new_from_icon_name("application-x-executable",
                                                         GTK_ICON_SIZE_DIALOG);
-@@ -679,8 +689,7 @@
+@@ -680,8 +690,7 @@ static void overview_layout(int n) {
      if (bw > maxw) { bh = bh * maxw / bw; bw = maxw; }
      g_thumb_w = bw;
      g_thumb_h = bh;
@@ -83,7 +83,7 @@ Last-Update: 2026-12-09
  }
  
  static gboolean wants_thumb(Window w, Window self) {
-@@ -858,8 +867,19 @@
+@@ -859,8 +868,19 @@ static void overview_refresh(void) {
          g_array_append_val(mine, w);
      }
      overview_layout(mine->len);
@@ -105,7 +105,7 @@ Last-Update: 2026-12-09
      overview_desks(cur, count, list, n, self);
      gdk_x11_display_error_trap_pop_ignored(gdk_display_get_default());
      gtk_widget_set_visible(g_ov_empty, mine->len == 0);
-@@ -904,11 +924,15 @@
+@@ -905,11 +925,15 @@ static gboolean page_is(const char *name) {
  
  static void set_page(const char *name) {
      if (!g_stack) return;
@@ -125,7 +125,7 @@ Last-Update: 2026-12-09
      gtk_stack_set_visible_child_name(GTK_STACK(g_stack), name);
      if (!strcmp(name, "overview")) {
          gtk_label_set_text(GTK_LABEL(g_hint),
-@@ -936,6 +960,22 @@
+@@ -937,6 +961,22 @@ static void size_to_monitor(void) {
      gtk_window_resize(GTK_WINDOW(g_win), g.width, g.height);
  }
  
@@ -148,7 +148,7 @@ Last-Update: 2026-12-09
  static void dash_present(void) {
      /* GNOME-style search reset on every open */
      if (g_apps_dirty) { reload_apps(); refilter(); }
-@@ -954,6 +994,8 @@
+@@ -955,6 +995,8 @@ static void dash_present(void) {
          g_idle_add(show_sync, NULL);
          g_timeout_add(300, show_sync, NULL);
      }
@@ -157,7 +157,7 @@ Last-Update: 2026-12-09
      if (g_search) gtk_widget_grab_focus(g_search);
  }
  
-@@ -1204,6 +1246,39 @@
+@@ -1205,6 +1247,39 @@ static gboolean app_matches(CoconApp *a) {
      return TRUE;
  }
  
@@ -197,7 +197,7 @@ Last-Update: 2026-12-09
  #define TILE_W 128      /* tile: fixed size, never stretched */
  #define TILE_H 120
  #define TILE_STRIDE 136 /* TILE_W + column spacing */
-@@ -1249,13 +1324,12 @@
+@@ -1250,13 +1325,12 @@ static void rebuild_grid(void) {
      for (GList *l = kids; l; l = l->next)
          gtk_container_remove(GTK_CONTAINER(g_grid), GTK_WIDGET(l->data));
      g_list_free(kids);
@@ -215,7 +215,7 @@ Last-Update: 2026-12-09
  }
  
  static void refilter(void) {
-@@ -1335,10 +1409,10 @@
+@@ -1336,10 +1410,10 @@ static void on_web_search_clicked(GtkButton *b, gpointer u) {
   * or search the web when no app matches. */
  static void on_search_activate(GtkEntry *e, gpointer u) {
      (void)e; (void)u;
@@ -230,7 +230,7 @@ Last-Update: 2026-12-09
      if (g_web_search && gtk_widget_get_visible(g_web_search))
          on_web_search_clicked(NULL, NULL);
      else if (g_pkg_search && gtk_widget_get_visible(g_pkg_search))
-@@ -1391,15 +1465,6 @@
+@@ -1392,15 +1466,6 @@ static void sel_clear(void) {
      g_sel = -1;
  }
  
@@ -246,7 +246,7 @@ Last-Update: 2026-12-09
  static void sel_set(int i) {
      GPtrArray *s = shown_apps();
      sel_clear();
-@@ -1726,13 +1791,18 @@
+@@ -1727,13 +1792,18 @@ static void on_theme_changed(GObject *o, GParamSpec *p, gpointer data) {
      g_idle_add(dash_theme_css, NULL);
  }
  
@@ -268,7 +268,7 @@ Last-Update: 2026-12-09
      int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
      if (g_ov_wall) {
          /* the wallpaper as on the monitor: the dash covers only the work
-@@ -1810,13 +1880,29 @@
+@@ -1811,13 +1881,29 @@ static void build_ui(void) {
          "#cocon-dash.ov entry:focus { border-color: @theme_selected_bg_color; }"
          "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
          "#cocon-dash.ov button.top { color: #ffffff; }"
@@ -299,7 +299,7 @@ Last-Update: 2026-12-09
      dash_theme_css(NULL);
      g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name",
          G_CALLBACK(on_theme_changed), NULL);
-@@ -1872,13 +1958,7 @@
+@@ -1873,13 +1959,7 @@ static void build_ui(void) {
      gtk_box_pack_start(GTK_BOX(ovbox), ovscroll, TRUE, TRUE, 0);
      GtkWidget *ovinner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
      gtk_container_add(GTK_CONTAINER(ovscroll), ovinner);

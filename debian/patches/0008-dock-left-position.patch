@@ -19,8 +19,6 @@ Description: dock: left position (full height, Show Applications), auto-hide set
 Forwarded: no
 Last-Update: 2026-12-07
 ---
-diff --git a/dock/README.md b/dock/README.md
-index 586c959..40d239e 100644
 --- a/dock/README.md
 +++ b/dock/README.md
 @@ -88,8 +88,24 @@ The autostart entry stays, `--daemon` then exits at once. Turning it
@@ -50,8 +48,6 @@ index 586c959..40d239e 100644
  (`accept_focus=FALSE`): clicking an icon launches without focusing the dock.
  Poll every 200 ms: EWMH `_NET_CLIENT_LIST` / `_NET_CURRENT_DESKTOP` /
  `_NET_WM_DESKTOP` / `_NET_WM_WINDOW_TYPE` / `_NET_WM_STATE` (hidden and
-diff --git a/dock/src/cocon-dock.c b/dock/src/cocon-dock.c
-index d74865b..2b52874 100644
 --- a/dock/src/cocon-dock.c
 +++ b/dock/src/cocon-dock.c
 @@ -12,6 +12,13 @@
@@ -643,8 +639,6 @@ index d74865b..2b52874 100644
      load_apps();
      build_ui();
      rebuild_dock();
-diff --git a/prefs/src/cocon-prefs.c b/prefs/src/cocon-prefs.c
-index 9b2f6f9..2d05dbb 100644
 --- a/prefs/src/cocon-prefs.c
 +++ b/prefs/src/cocon-prefs.c
 @@ -795,6 +795,43 @@ static void page_lock(void) {

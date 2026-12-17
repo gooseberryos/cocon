@@ -23,9 +23,9 @@ Description: Mixed mode: the light theme with a dark panel, dock and wallpaper
 Forwarded: no
 Last-Update: 2026-12-08
 ---
---- a/ctrl/README.md	2026-12-05 16:33:27.000000000 +0530
-+++ b/ctrl/README.md	2026-12-08 08:22:11.742502687 +0530
-@@ -42,7 +42,7 @@
+--- a/ctrl/README.md
++++ b/ctrl/README.md
+@@ -42,7 +42,7 @@ Runtime deps: `gtk+3`, X11 — already present on SliTaz LXDE.
  ```sh
  ./src/cocon-ctrl            # toggle the panel (single-instance)
  ./src/cocon-ctrl --toggle   # same
@@ -34,9 +34,9 @@ Last-Update: 2026-12-08
  ./src/cocon-ctrl --accent '#3584e4'   # or default: accent color of both modes
  ./src/cocon-ctrl --show     # force show
  ./src/cocon-ctrl --hide     # hide
---- a/ctrl/src/cocon-ctrl.c	2026-12-08 08:45:07.622459649 +0530
-+++ b/ctrl/src/cocon-ctrl.c	2026-12-08 08:22:06.046502866 +0530
-@@ -1063,6 +1063,8 @@
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -1063,6 +1063,8 @@ static gboolean on_bat_check(gpointer u) {
  #define LIGHT_BASE   "#ffffff"
  #define WALL_DARK    flavor("wallpaper-dark", "/usr/share/cocon/wallpapers/slitaz-dark.jpg")
  #define WALL_LIGHT   flavor("wallpaper-light", "/usr/share/cocon/wallpapers/slitaz-light.jpg")
@@ -45,7 +45,7 @@ Last-Update: 2026-12-08
  
  static gboolean theme_available(void) {
      char *t = g_build_filename(".themes", THEME_DARK, NULL);
-@@ -1108,6 +1110,79 @@
+@@ -1108,6 +1110,79 @@ static gboolean theme_is_dark(void) {
      return dark;
  }
  
@@ -125,7 +125,7 @@ Last-Update: 2026-12-08
  /* [desktop] keys of Cocon Files, saved per theme as <key>-dark and
   * <key>-light in the same group */
  static const char *desk_keys[] = { "wallpaper", "wallpaper-mode", "background" };
-@@ -1127,14 +1202,15 @@
+@@ -1127,14 +1202,15 @@ static gboolean desk_slot_ok(GKeyFile *kf, const char *t) {
      return ok;
  }
  
@@ -145,7 +145,7 @@ Last-Update: 2026-12-08
          /* same theme again: the desktop in use is already this one,
           * only a fresh account gets the default */
          if (g_key_file_has_key(kf, "desktop", "wallpaper", NULL))
-@@ -1150,7 +1226,7 @@
+@@ -1150,7 +1226,7 @@ static void desk_switch(gboolean was_dark, gboolean dark) {
          }
      }
  
@@ -154,7 +154,7 @@ Last-Update: 2026-12-08
          for (int i = 0; i < 3; i++) {
              char *k = g_strdup_printf("%s-%s", desk_keys[i], to);
              char *v = g_key_file_get_string(kf, "desktop", k, NULL);
-@@ -1165,12 +1241,12 @@
+@@ -1165,12 +1241,12 @@ static void desk_switch(gboolean was_dark, gboolean dark) {
          char *dark_wall = home_path(".themes/SliTaz-Dark/wallpaper/slitaz-dark.jpg");
          const char *wall = dark
              ? (g_file_test(WALL_DARK, G_FILE_TEST_EXISTS) ? WALL_DARK : dark_wall)
@@ -169,7 +169,7 @@ Last-Update: 2026-12-08
          }
          g_free(dark_wall);
      }
-@@ -1423,12 +1499,15 @@
+@@ -1423,12 +1499,15 @@ static void ob_theme_set(const char *ob, gboolean dark, const char *T) {
      g_free(c);
  }
  
@@ -189,7 +189,7 @@ Last-Update: 2026-12-08
  
      /* GTK2 */
      char *gtk2 = home_path(".gtkrc-2.0");
-@@ -1585,7 +1664,7 @@
+@@ -1585,7 +1664,7 @@ static void theme_apply(gboolean dark) {
       * new theme, else the SliTaz default. */
      char *lxf = g_find_program_in_path("cocon-files");
      if (lxf)
@@ -198,7 +198,7 @@ Last-Update: 2026-12-08
      g_free(lxf);
  
      /* TazTerm: its own light/dark themes, new windows pick it up */
-@@ -1725,6 +1804,12 @@
+@@ -1725,6 +1804,12 @@ static void snd_icon_set(const char *name) {
      cur = name;
  }
  
@@ -211,7 +211,7 @@ Last-Update: 2026-12-08
  /* Dark row follows the mode: moon/sun icon + one-line state blurb. */
  static void dark_row_sync(gboolean dark) {
      static int last = -1;
-@@ -2637,11 +2722,11 @@
+@@ -2637,11 +2722,11 @@ static void on_startup(GApplication *app, gpointer u) {
      build_ui();
      refresh_stats();
      debug_dump();
@@ -227,7 +227,7 @@ Last-Update: 2026-12-08
      g_timeout_add_seconds(POLL_S, on_poll, NULL);
      if (g_daemon) {
          pthread_t th;
-@@ -2670,9 +2755,9 @@
+@@ -2670,9 +2755,9 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
              accent = g_strdup(argv[++i]);
              continue;
          }
@@ -239,7 +239,7 @@ Last-Update: 2026-12-08
              continue;
          }
          if (!strcmp(argv[i], "--toggle"))
-@@ -2696,14 +2781,14 @@
+@@ -2696,14 +2781,14 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
          accent_save(strcmp(accent, "default") ? accent : NULL);
          g_free(accent);
          if (theme < 0)
@@ -258,9 +258,9 @@ Last-Update: 2026-12-08
              g_syncing = FALSE;
          }
          return 0;
---- a/dock/README.md	2026-12-08 08:45:07.630459649 +0530
-+++ b/dock/README.md	2026-12-08 08:43:44.506462249 +0530
-@@ -98,9 +98,9 @@
+--- a/dock/README.md
++++ b/dock/README.md
+@@ -98,9 +98,9 @@ Applications button at the foot that runs `cocon-dash --toggle`.
  
  Look: `[dock] style=dark` uses the GTK theme's dark variant
  (`gtk-dark.css`) in light mode too, like GNOME Shell's dash (default
@@ -273,9 +273,9 @@ Last-Update: 2026-12-08
  
  Auto-hide: `[dock] autohide=true|false`. Default on at the bottom, off on the
  left. Off keeps the bar on screen and reserves its edge with
---- a/dock/src/cocon-dock.c	2026-12-08 08:45:07.630459649 +0530
-+++ b/dock/src/cocon-dock.c	2026-12-08 08:53:46.430443421 +0530
-@@ -1158,8 +1158,9 @@
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -1158,8 +1158,9 @@ static gboolean dock_theme_css(gpointer data) {
      GdkRGBA bg, fg;
      theme_rgba(ctx, "bg_color", "#14161a", &bg);
      theme_rgba(ctx, "fg_color", "#ffffff", &fg);
@@ -286,7 +286,7 @@ Last-Update: 2026-12-08
          GdkRGBA c;
          if (gdk_rgba_parse(&c, v)) bg = c;
      }
-@@ -1357,8 +1358,12 @@
+@@ -1357,8 +1358,12 @@ static void on_apps_changed(GAppInfoMonitor *m, gpointer u) {
  static void on_conf_changed(GFileMonitor *m, GFile *f, GFile *o,
          GFileMonitorEvent e, gpointer u) {
      (void)m; (void)f; (void)o; (void)u;
@@ -299,9 +299,9 @@ Last-Update: 2026-12-08
          e == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT) {
          if (g_theme_css) dock_theme_css(NULL);  /* style, colour, opacity */
          gboolean left = config_load_left();
---- a/files/src/cocon-files.c	2026-12-08 08:45:07.622459649 +0530
-+++ b/files/src/cocon-files.c	2026-12-08 08:22:59.766501185 +0530
-@@ -5997,6 +5997,26 @@
+--- a/files/src/cocon-files.c
++++ b/files/src/cocon-files.c
+@@ -6005,6 +6005,26 @@ static char *flavor_get(const char *key, const char *def) {
      return g_strdup(def);
  }
  
@@ -328,7 +328,7 @@ Last-Update: 2026-12-08
  /* Fresh account: our own SliTaz wallpaper matching the GTK theme in use
   * (SliTaz-Dark by default), the same values cocon-ctrl dark mode writes. */
  static void desk_cfg_default(void) {
-@@ -6006,11 +6026,18 @@
+@@ -6014,11 +6034,18 @@ static void desk_cfg_default(void) {
          g_object_get(s, "gtk-theme-name", &name, NULL);
      gboolean dark = !name || strstr(name, "Dark") || strstr(name, "dark");
      g_free(name);
@@ -351,9 +351,9 @@ Last-Update: 2026-12-08
      gdk_rgba_parse(&dcfg.color, bg);
      g_free(bg);
  }
---- a/panel/README.md	2026-12-08 08:45:07.630459649 +0530
-+++ b/panel/README.md	2026-12-08 08:43:44.506462249 +0530
-@@ -154,7 +154,8 @@
+--- a/panel/README.md
++++ b/panel/README.md
+@@ -154,7 +154,8 @@ height=30
  # theme = colours of the GTK theme; dark = its dark variant
  # (gtk-dark.css) in light mode too, for the bar and its popups
  style=theme
@@ -363,9 +363,9 @@ Last-Update: 2026-12-08
  background=
  
  [clock]
---- a/panel/src/cocon-panel.c	2026-12-08 08:45:07.630459649 +0530
-+++ b/panel/src/cocon-panel.c	2026-12-08 08:53:30.254443927 +0530
-@@ -3521,7 +3521,9 @@
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -3521,7 +3521,9 @@ static gboolean theme_css(gpointer u) {
      theme_rgba(ctx, "bg_color", "#14161a", &bg);
      theme_rgba(ctx, "fg_color", "#eeeeee", &fg);
      theme_rgba(ctx, "selected_bg_color", "#e8762b", &ac);
@@ -376,7 +376,7 @@ Last-Update: 2026-12-08
          bg = g_bar_bg;
      g_accent = ac;
      g_fgc = fg;
-@@ -3620,8 +3622,11 @@
+@@ -3620,8 +3622,11 @@ static void reload(void) {
  static void on_conf_changed(GFileMonitor *m, GFile *f, GFile *o,
                              GFileMonitorEvent ev, gpointer u) {
      (void)m; (void)f; (void)o; (void)u;
@@ -389,9 +389,9 @@ Last-Update: 2026-12-08
          reload();
  }
  
---- a/prefs/src/cocon-prefs.c	2026-12-08 08:45:07.622459649 +0530
-+++ b/prefs/src/cocon-prefs.c	2026-12-08 08:22:45.306501637 +0530
-@@ -273,7 +273,12 @@
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -273,7 +273,12 @@ static GtkWidget *run_button(const char *label, const char *cmd) {
  
  /* ---------- Appearance ---------- */
  
@@ -405,7 +405,7 @@ Last-Update: 2026-12-08
  
  static gboolean theme_is_dark(void) {
      char *name = NULL;
-@@ -286,6 +291,28 @@
+@@ -286,6 +291,28 @@ static gboolean theme_is_dark(void) {
      return dark;
  }
  
@@ -434,7 +434,7 @@ Last-Update: 2026-12-08
  /* Accent: cocon-ctrl names the theme of an accent <theme>-<rrggbb>, the
   * SliTaz orange keeps the plain name. The dots show the one in use. */
  static struct { const char *hex, *name; } accents[] = {
-@@ -370,10 +397,10 @@
+@@ -370,10 +397,10 @@ static GtkWidget *accent_dots(void) {
  
  /* follows cocon-ctrl too: the theme reaches us through xsettings */
  static void style_sync(void) {
@@ -448,7 +448,7 @@ Last-Update: 2026-12-08
      g_syncing = FALSE;
  }
  
-@@ -381,7 +408,7 @@
+@@ -381,7 +408,7 @@ static void wall_sync(void);
  
  static void on_theme_notify(GObject *o, GParamSpec *ps, gpointer u) {
      (void)o; (void)ps; (void)u;
@@ -457,7 +457,7 @@ Last-Update: 2026-12-08
      accent_sync();
      wall_sync();                          /* "(in use)" follows the mode */
  }
-@@ -396,16 +423,20 @@
+@@ -396,16 +423,20 @@ static void on_style(GtkToggleButton *b, gpointer u) {
          g_syncing = FALSE;
          return;
      }
@@ -482,7 +482,7 @@ Last-Update: 2026-12-08
   * writes both (Cocon Files redraws at once), the other one only its
   * slot. All three keys of a mode are written together: ctrl takes a slot
   * only when its image exists or its placement is "color". */
-@@ -414,40 +445,48 @@
+@@ -414,40 +445,48 @@ static const char *wall_keys[] = { "wallpaper", "wallpaper-mode", "background" }
  static const char *wall_modes[] = { "fill", "fit", "center", "tile", "stretch", "color" };
  
  typedef struct {
@@ -541,7 +541,7 @@ Last-Update: 2026-12-08
          Wall *w = &g_walls[n];
          char *v = wall_get(kf, w, 0);
          if (g_file_test(v, G_FILE_TEST_EXISTS))
-@@ -464,9 +503,7 @@
+@@ -464,9 +503,7 @@ static void wall_sync(void) {
          if (!gdk_rgba_parse(&rgba, v)) gdk_rgba_parse(&rgba, "#000000");
          gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(w->bg), &rgba);
          g_free(v);
@@ -552,7 +552,7 @@ Last-Update: 2026-12-08
      }
      g_syncing = FALSE;
      g_key_file_free(kf);
-@@ -485,7 +522,7 @@
+@@ -485,7 +522,7 @@ static void wall_save(Wall *w) {
                             (int)(c.green * 255 + .5), (int)(c.blue * 255 + .5));
      char *path = user_conf("files.conf"), *sys = g_build_filename(SYS_DIR, "files.conf", NULL);
      GKeyFile *kf = kf_open(path, sys);
@@ -561,7 +561,7 @@ Last-Update: 2026-12-08
      for (int i = 0; i < 3; i++) {
          if (!v[i]) continue;
          char *k = wall_key(w, i, TRUE);
-@@ -724,25 +761,40 @@
+@@ -724,25 +761,40 @@ static void page_appearance(void) {
          GtkWidget *list = section(box, _("Style"));
          GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
          gtk_style_context_add_class(gtk_widget_get_style_context(bb), "linked");

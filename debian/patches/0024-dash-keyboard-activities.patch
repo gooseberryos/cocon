@@ -17,10 +17,9 @@ Author: Niyas C <contact.opensourcefeed@gmail.com>
 Forwarded: no
 Last-Update: 2026-12-08
 ---
-diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
---- a/dash/src/cocon-dash.c	2026-12-08 15:19:49.621718864 +0530
-+++ b/dash/src/cocon-dash.c	2026-12-08 21:47:32.524991188 +0530
-@@ -55,6 +55,7 @@
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -55,6 +55,7 @@ typedef struct {
  
  static GtkApplication *g_app;
  static GtkWidget *g_win, *g_search, *g_grid, *g_sidebar, *g_count;
@@ -28,7 +27,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
  static GtkWidget *g_pkg_search = NULL; /* "Search in packages" (empty grid) */
  static GtkWidget *g_pkg_label = NULL;  /* its label */
  static GAppInfo *g_pkg_info = NULL;  /* spk-gui.desktop, NULL = not installed */
-@@ -1195,6 +1196,7 @@
+@@ -1196,6 +1197,7 @@ static void refilter(void) {
      for (guint i = 0; i < g_apps->len; i++)
          if (app_matches(g_apps->pdata[i])) visible++;
  
@@ -36,7 +35,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
      rebuild_grid(); /* re-attach matching tiles, fixed size */
  
      char *txt = g_strdup_printf(
-@@ -1277,12 +1279,102 @@
+@@ -1278,12 +1280,102 @@ static GtkWidget *top_button(const char *desktop_id, const char *icon,
  
  /* Return/KP_Enter caught closest to the field: GtkSearchEntry's
   * "activate" signal is not always enough (focus, IM, theme). */
@@ -139,7 +138,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
      return FALSE;
  }
  
-@@ -1581,10 +1673,12 @@
+@@ -1582,10 +1674,12 @@ static void build_ui(void) {
      gtk_css_provider_load_from_data(css,
          "#cocon-dash entry { font-size: 18px; padding: 10px 16px; border-radius: 24px; }"
          /* themes color the border on :focus only: keep the accent always on */
@@ -153,7 +152,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
          "#cocon-dash button.tile label { font-size: 12px; }"
          "#cocon-dash .cat { padding: 8px 14px; border-radius: 8px; }"
          "#cocon-dash button.top { border-radius: 20px; padding: 8px; }"
-@@ -1599,7 +1693,7 @@
+@@ -1600,7 +1694,7 @@ static void build_ui(void) {
          " background: none; box-shadow: none; }"
          "#cocon-dash button.desk:hover { border-color: rgba(255,255,255,0.35); }"
          "#cocon-dash button.desk-current, #cocon-dash button.desk-current:hover"
@@ -162,7 +161,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
          /* the overview: on the dimmed wallpaper (on_win_draw), light text */
          "#cocon-dash.ov { background: transparent; }"
          "#cocon-dash.ov label.thumb-title { color: #ffffff; font-size: 13px; }"
-@@ -1609,7 +1703,7 @@
+@@ -1610,7 +1704,7 @@ static void build_ui(void) {
          "#cocon-dash.ov button.thumb-close image { color: #ffffff; -gtk-icon-style: symbolic; }"
          "#cocon-dash.ov entry, #cocon-dash.ov entry:backdrop { background: rgba(255,255,255,0.12);"
          " color: #ffffff; border-color: rgba(255,255,255,0.22); box-shadow: none; }"
@@ -171,7 +170,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
          "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
          "#cocon-dash.ov button.top { color: #ffffff; }"
          "#cocon-dash .ov-empty { color: #888; font-size: 16px; }", -1, NULL);
-@@ -1916,6 +2010,7 @@
+@@ -1917,6 +2011,7 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
      int argc; char **argv = g_application_command_line_get_arguments(cl, &argc);
      gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE, do_quit = FALSE;
      gboolean do_swipe_up = FALSE, do_swipe_down = FALSE, do_overview = FALSE;
@@ -179,7 +178,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
      for (int i = 1; i < argc; i++) {
          if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
          else if (!strcmp(argv[i], "--show")) do_show = TRUE;
-@@ -1925,6 +2020,8 @@
+@@ -1926,6 +2021,8 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
          /* touchpad swipes from cocon-gestures */
          else if (!strcmp(argv[i], "--swipe-up")) do_swipe_up = TRUE;
          else if (!strcmp(argv[i], "--overview")) do_overview = TRUE;
@@ -188,7 +187,7 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
          else if (!strcmp(argv[i], "--swipe-down")) do_swipe_down = TRUE;
      }
      g_strfreev(argv);
-@@ -1932,6 +2029,7 @@
+@@ -1933,6 +2030,7 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl, gpointer
      if (do_hide) dash_hide();
      else if (do_swipe_up || do_swipe_down) dash_swipe(do_swipe_up);
      else if (do_overview) dash_overview();
@@ -196,10 +195,9 @@ diff -ruN base/dash/src/cocon-dash.c cur/dash/src/cocon-dash.c
      else if (do_show) dash_show();
      else if (do_toggle) dash_toggle();
      else g_application_activate(app);
-diff -ruN base/panel/src/cocon-panel.c cur/panel/src/cocon-panel.c
---- a/panel/src/cocon-panel.c	2026-12-08 14:04:50.413859601 +0530
-+++ b/panel/src/cocon-panel.c	2026-12-08 21:37:24.701010201 +0530
-@@ -1816,7 +1816,8 @@
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -1816,7 +1816,8 @@ static void spawn(const char *cmd) {
      }
  }
  
@@ -209,7 +207,7 @@ diff -ruN base/panel/src/cocon-panel.c cur/panel/src/cocon-panel.c
  
  static gboolean on_start_scroll(GtkWidget *w, GdkEventScroll *e, gpointer u) {
      (void)w; (void)u;
-@@ -3400,7 +3401,7 @@
+@@ -3400,7 +3401,7 @@ static void panel_build(int i, GdkMonitor *mon) {
      gtk_widget_set_margin_start(start, EDGE_PX);   /* off the screen edge */
      gtk_container_add(GTK_CONTAINER(sev), start);
      gtk_box_pack_start(GTK_BOX(start),

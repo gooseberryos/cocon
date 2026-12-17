@@ -1,3 +1,34 @@
+cocon (0~hg20261215.r259-1) unstable; urgency=medium
+
+  * New upstream snapshot (hg r259, 2026-12-15):
+    - cocon-player: the cover art is decoded into a 64-byte aligned
+      buffer (swscale wrote past the cairo stride and could crash);
+      400 ms ALSA buffer and read-ahead against sound gaps
+    - cocon-dm: the user's face picture on the login screen, read safely
+      by the root greeter (no symlink, owned by the user, PNG only, size
+      limits); optional numlock setting in dm.conf
+    - cocon-ctrl-helper: NTFS volumes mounted with iocharset=utf8
+    - cocon-files: USB key and USB disk icons; no framed line along the
+      sidebar edge
+    - cocon-su: root's windows get the base theme of the user's accent
+    - cocon-edit: followed files reload only the visible tab, at most
+      once a second
+    - Spanish, Korean, Simplified Chinese and Turkish translations
+  * Drop patch 0018 (dash opens the app grid at its final layout):
+    merged upstream as r243 and r244.
+  * Refresh the patches for the new snapshot. 0003: the welcome screen
+    no longer has a Terminal tile, so its hunk is gone; 0007: dm links
+    x11 as well; 0020 and 0031: the new Spanish desktop entry lines
+    follow the same renames.
+  * Patch 0031: the cocon-su card gets its inner space from CSS padding
+    (the icon and the password field touched its edges) and shows the
+    error line only when there is an error.
+  * New patch 0034: cocon-polkit, a polkit authentication agent with the
+    cocon-su card look, started by XDG autostart in the Cocon session.
+    Build-Depends on libpolkit-agent-1-dev; no longer recommends lxpolkit.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Thu, 17 Dec 2026 09:30:00 +0530
+
 cocon (0~hg20261205.r232-24) unstable; urgency=medium
 
   * Patch 0033: a power icon in the top bar's corner opens the Leave

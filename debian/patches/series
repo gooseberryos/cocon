@@ -11,7 +11,6 @@
 0012-gestures.patch
 0016-dm-plymouth-handover.patch
 0017-panel-dock-dark-style.patch
-0018-dash-open-at-final-layout.patch
 0019-theme-mixed-mode.patch
 0020-app-grid-polish.patch
 0021-dash-overview.patch
@@ -27,3 +26,4 @@
 0031-gooseberry-polish.patch
 0032-gnome-activities-power-dialog.patch
 0033-leave-dialog-panel-button-super-a.patch
+0034-polkit-agent.patch

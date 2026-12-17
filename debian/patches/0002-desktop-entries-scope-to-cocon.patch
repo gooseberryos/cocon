@@ -5,23 +5,23 @@ Description: Keep Cocon-only desktop entries out of other desktops
 Forwarded: no
 Last-Update: 2026-12-07
 ---
---- a/ctrl/data/cocon-ctrl.desktop	2026-12-05 16:33:27.000000000 +0530
-+++ b/ctrl/data/cocon-ctrl.desktop	2026-12-07 08:35:15.111972814 +0530
-@@ -13,3 +13,4 @@
+--- a/ctrl/data/cocon-ctrl.desktop
++++ b/ctrl/data/cocon-ctrl.desktop
+@@ -14,3 +14,4 @@ Comment[tr]=SliTaz Cocon (Ctrl+Süper) için hızlı ayarlar açılır paneli
  Exec=cocon-ctrl --toggle
  Icon=cocon-ctrl
  Categories=Settings;
 +NotShowIn=GNOME;KDE;XFCE;
---- a/logout/data/cocon-logout.desktop	2026-12-05 16:33:27.000000000 +0530
-+++ b/logout/data/cocon-logout.desktop	2026-12-07 08:35:15.107972814 +0530
-@@ -15,3 +15,4 @@
+--- a/logout/data/cocon-logout.desktop
++++ b/logout/data/cocon-logout.desktop
+@@ -17,3 +17,4 @@ Comment[tr]=X oturumundan çıkış yapın, sistemi yeniden başlatın veya kapa
  Exec=cocon-logout
  Icon=cocon-logout
  Categories=System;
 +NotShowIn=GNOME;KDE;XFCE;
---- a/welcome/data/cocon-welcome-autostart.desktop	2026-12-05 16:33:27.000000000 +0530
-+++ b/welcome/data/cocon-welcome-autostart.desktop	2026-12-07 08:35:15.103972814 +0530
-@@ -9,3 +9,4 @@
+--- a/welcome/data/cocon-welcome-autostart.desktop
++++ b/welcome/data/cocon-welcome-autostart.desktop
+@@ -10,3 +10,4 @@ Name[tr]=SliTaz'a hoşgeldiniz - başlangıçta
  Exec=cocon-welcome --autostart
  Icon=cocon-welcome
  NoDisplay=true

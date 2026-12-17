@@ -29,132 +29,9 @@ Description: Activities button with the desktop dots, power dialog, fixes
 Forwarded: not-needed
 Last-Update: 2026-12-14
 ---
---- a/panel/src/cocon-panel.c
-+++ b/panel/src/cocon-panel.c
-@@ -619,29 +619,23 @@
-                          || t->desktop == 0xFFFFFFFF);
- }
- 
--static void on_desk_clicked(GtkButton *b, gpointer u) {
--    (void)b;
--    desk_switch(GPOINTER_TO_UINT(u));
--}
--
-+/* Activities indicator, as GNOME's: one dot per desktop inside the
-+ * Activities button, the current one a wider pill. The dots are not
-+ * buttons: a click anywhere on the button opens the overview, where the
-+ * desktops are switched (scrolling over it switches too). */
- static void desks_fill(Panel *p) {
-     GList *kids = gtk_container_get_children(GTK_CONTAINER(p->desks));
-     for (GList *l = kids; l; l = l->next)
-         gtk_widget_destroy(l->data);
-     g_list_free(kids);
--    if (g_ndesks < 2) { gtk_widget_hide(p->desks); return; }
--    for (unsigned long d = 0; d < g_ndesks && d < 32; d++) {
--        GtkWidget *b = gtk_button_new();
--        gtk_widget_set_can_focus(b, FALSE);
--        gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
--        GtkStyleContext *c = gtk_widget_get_style_context(b);
-+    unsigned long n = MAX(g_ndesks, 1);
-+    for (unsigned long d = 0; d < n && d < 32; d++) {
-+        GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-+        gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
-+        GtkStyleContext *c = gtk_widget_get_style_context(dot);
-         gtk_style_context_add_class(c, "desk");
--        if (d == g_cur_desk) gtk_style_context_add_class(c, "current");
--        char *tip = g_strdup_printf(_("Desktop %lu"), d + 1);
--        gtk_widget_set_tooltip_text(b, tip);
--        g_free(tip);
--        g_signal_connect(b, "clicked", G_CALLBACK(on_desk_clicked), GUINT_TO_POINTER(d));
--        gtk_box_pack_start(GTK_BOX(p->desks), b, FALSE, FALSE, 0);
-+        if (d == g_cur_desk || n == 1) gtk_style_context_add_class(c, "current");
-+        gtk_box_pack_start(GTK_BOX(p->desks), dot, FALSE, FALSE, 0);
-     }
-     gtk_widget_show_all(p->desks);
- }
-@@ -2452,6 +2446,9 @@
- 
- static GtkWidget *bat_area(void) {
-     GtkWidget *da = gtk_drawing_area_new();
-+    /* no X window of its own: it would take the clicks meant for the
-+     * status button around it (a click on the battery did nothing) */
-+    gtk_widget_set_has_window(da, FALSE);
-     gtk_widget_set_size_request(da, 26, 16);
-     gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
-     g_signal_connect(da, "draw", G_CALLBACK(on_bat_draw), NULL);
-@@ -2774,17 +2771,6 @@
-     return img;
- }
- 
--static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb) {
--    GtkWidget *b = gtk_button_new();
--    GtkWidget *img = flat_image(icon);
--    gtk_container_add(GTK_CONTAINER(b), img);
--    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
--    gtk_widget_set_can_focus(b, FALSE);
--    gtk_widget_set_tooltip_text(b, tip);
--    g_signal_connect(b, "clicked", cb, NULL);
--    return b;
--}
--
- /* ---------- system tray (XEmbed) ---------- */
- 
- /* freedesktop System Tray 0.3: own _NET_SYSTEM_TRAY_S<n>, embed the icons
-@@ -3535,11 +3521,18 @@
-     GtkWidget *start = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-     gtk_widget_set_margin_start(start, EDGE_PX);   /* off the screen edge */
-     gtk_container_add(GTK_CONTAINER(sev), start);
--    gtk_box_pack_start(GTK_BOX(start),
--        icon_button("cocon-dash", _("Activities"), G_CALLBACK(on_dash)), FALSE, FALSE, 0);
-+    /* Activities: the desktop dots in one button, as GNOME's (the app
-+     * grid is on the dock) */
-+    GtkWidget *act = gtk_button_new();
-+    gtk_button_set_relief(GTK_BUTTON(act), GTK_RELIEF_NONE);
-+    gtk_widget_set_can_focus(act, FALSE);
-+    gtk_widget_set_tooltip_text(act, _("Activities"));
-+    gtk_style_context_add_class(gtk_widget_get_style_context(act), "activities");
-+    g_signal_connect(act, "clicked", G_CALLBACK(on_dash), NULL);
-     p->desks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-     gtk_style_context_add_class(gtk_widget_get_style_context(p->desks), "desks");
--    gtk_box_pack_start(GTK_BOX(start), p->desks, FALSE, FALSE, 0);
-+    gtk_container_add(GTK_CONTAINER(act), p->desks);
-+    gtk_box_pack_start(GTK_BOX(start), act, FALSE, FALSE, 0);
-     p->tasks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-     /* every window button the width of the widest (TITLE_CHARS at most),
-      * equal shares when short of room. Not width_chars on the label: it
-@@ -3565,6 +3558,7 @@
-                                               GTK_ICON_SIZE_MENU);
-     gtk_image_set_pixel_size(GTK_IMAGE(p->dnd_img), 14);
-     p->dot = gtk_drawing_area_new();
-+    gtk_widget_set_has_window(p->dot, FALSE);   /* clicks go to the clock */
-     gtk_widget_set_size_request(p->dot, 14, 14);
-     gtk_widget_set_valign(p->dot, GTK_ALIGN_CENTER);
-     g_signal_connect(p->dot, "draw", G_CALLBACK(on_dot_draw), NULL);
-@@ -3679,8 +3673,8 @@
-         "#cocon-panel button.task.active { background: rgba(%d,%d,%d,0.16); }"
-         "#cocon-panel button.task.minimized label { color: rgba(%d,%d,%d,0.55); }"
-         "#cocon-panel button.task.urgent { background: rgba(%d,%d,%d,0.55); }"
--        "#cocon-panel button.desk { background: rgba(%d,%d,%d,0.35); }"
--        "#cocon-panel button.desk.current { background: rgb(%d,%d,%d); min-width: 18px; }"
-+        "#cocon-panel .desks .desk { background: rgba(%d,%d,%d,0.35); }"
-+        "#cocon-panel .desks .desk.current { background: rgb(%d,%d,%d); min-width: 22px; }"
-         "#cocon-panel-cal { background: rgb(%d,%d,%d); border: 1px solid rgba(%d,%d,%d,0.15); border-radius: %dpx; }"
-         "#cocon-panel-cal .day.today { background: rgb(%d,%d,%d); color: #ffffff; }"
-         "#cocon-panel-cal .day.other, #cocon-panel-cal .week,"
-@@ -3713,8 +3707,8 @@
-         "#cocon-panel button { padding: 0 6px; margin: 2px 1px; min-height: 0;"
-         " border: none; box-shadow: none; background: none; border-radius: 6px; }"
-         "#cocon-panel button.task { padding: 0 8px; }"
--        "#cocon-panel .desks { margin: 0 6px; }"
--        "#cocon-panel button.desk { min-width: 8px; min-height: 8px; padding: 0;"
-+        "#cocon-panel button.activities { padding: 0 8px; border-radius: 99px; }"
-+        "#cocon-panel .desks .desk { min-width: 8px; min-height: 8px; padding: 0;"
-         " margin: 0 3px; border-radius: 99px; }"
-         "#cocon-panel button.clock { padding: 0 12px; }"
-         "#cocon-panel button.clock.right { padding: 0 8px; }"
 --- a/ctrl/src/cocon-ctrl.c
 +++ b/ctrl/src/cocon-ctrl.c
-@@ -1043,8 +1043,28 @@
+@@ -1043,8 +1043,28 @@ static void bl_set(int pct) {
      gboolean done = f && fprintf(f, "%d\n", v) > 0;
      if (f && fclose(f) != 0)
          done = FALSE;
@@ -185,7 +62,7 @@ Last-Update: 2026-12-14
      g_free(path);
  }
  
-@@ -2915,22 +2935,13 @@
+@@ -2915,22 +2935,13 @@ static gboolean on_mixer_button_press(GtkWidget *w, GdkEventButton *e,
      return FALSE;
  }
  
@@ -211,7 +88,7 @@ Last-Update: 2026-12-14
  }
  
  static void on_prefs_clicked(GtkButton *b, gpointer u) {
-@@ -3252,52 +3263,19 @@
+@@ -3252,52 +3263,19 @@ static void build_ui(void) {
          gtk_box_pack_start(GTK_BOX(apps), sys_btn, TRUE, TRUE, 0);
      if (mon_btn)
          gtk_box_pack_start(GTK_BOX(apps), mon_btn, TRUE, TRUE, 0);
@@ -277,7 +154,7 @@ Last-Update: 2026-12-14
  }
 --- a/logout/src/cocon-logout.c
 +++ b/logout/src/cocon-logout.c
-@@ -98,20 +98,46 @@
+@@ -98,20 +98,46 @@ static void do_exit(void) {
      _exit(0);
  }
  
@@ -326,7 +203,7 @@ Last-Update: 2026-12-14
  /* Lock: the session and its windows stay. cocon-lock is optional, the
   * button only shows when it is installed. Our overlay is gone by now:
   * sync so the X server has unmapped it before cocon-lock grabs. */
-@@ -145,7 +171,7 @@
+@@ -145,7 +171,7 @@ static void helper_argv(const char **argv, const char *arg) {
  
  /* Suspend shows only when the helper may run without a password and the
   * kernel can suspend to RAM. */
@@ -335,7 +212,7 @@ Last-Update: 2026-12-14
      if (!g_file_test(CTRL_HELPER, G_FILE_TEST_IS_EXECUTABLE))
          return FALSE;
      const char *argv[6];
-@@ -159,6 +185,11 @@
+@@ -159,6 +185,11 @@ static gboolean have_suspend(void) {
      return g_spawn_check_exit_status(st, NULL);
  }
  
@@ -347,7 +224,7 @@ Last-Update: 2026-12-14
  /* lock.conf [lock] suspend, the cocon-prefs switch (default on) */
  static gboolean lock_before_suspend(void) {
      gboolean on = TRUE;
-@@ -190,7 +221,12 @@
+@@ -190,7 +221,12 @@ static void do_suspend(void) {
      gboolean lock = have_lock() && lock_before_suspend();
      if (lock)
          argv[i++] = "cocon-lock";
@@ -361,7 +238,7 @@ Last-Update: 2026-12-14
      if (dbg())
          g_printerr("cocon-logout: suspend%s\n", lock ? " (locked)" : "");
      gdk_display_sync(gdk_display_get_default());
-@@ -265,16 +301,52 @@
+@@ -265,16 +301,52 @@ static void overlay_done(GtkButton *b, gpointer u) {
      gtk_main_quit();
  }
  
@@ -418,7 +295,7 @@ Last-Update: 2026-12-14
              -1, NULL);
          gtk_style_context_add_provider_for_screen(
              gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
-@@ -285,22 +357,29 @@
+@@ -285,22 +357,29 @@ static GtkWidget *overlay_begin(Overlay *o, const char *icon) {
      GtkWidget *win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
      o->win = win;
      gtk_widget_set_name(win, "cocon-logout");
@@ -453,7 +330,7 @@ Last-Update: 2026-12-14
      return content;
  }
  
-@@ -312,7 +391,7 @@
+@@ -312,7 +391,7 @@ static GtkWidget *action_button(const char *label, const char *icon, int resp,
          gtk_button_set_image(GTK_BUTTON(b), img);
          gtk_button_set_image_position(GTK_BUTTON(b), GTK_POS_LEFT);
      }
@@ -462,7 +339,7 @@ Last-Update: 2026-12-14
      g_object_set_data(G_OBJECT(b), "resp", GINT_TO_POINTER(resp));
      g_signal_connect(b, "clicked", G_CALLBACK(overlay_done), o);
      return b;
-@@ -386,9 +465,9 @@
+@@ -386,9 +465,9 @@ static gboolean confirm_dialog(Action a) {
      gtk_widget_set_halign(row, GTK_ALIGN_CENTER);
      gtk_box_pack_start(GTK_BOX(box), row, FALSE, FALSE, 10);
      GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
@@ -474,7 +351,7 @@ Last-Update: 2026-12-14
      gtk_box_pack_start(GTK_BOX(row), cancel, FALSE, FALSE, 0);
      gtk_box_pack_start(GTK_BOX(row), ok, FALSE, FALSE, 0);
  
-@@ -399,43 +478,71 @@
+@@ -399,43 +478,71 @@ static gboolean confirm_dialog(Action a) {
  
  /* ---------- main action dialog ---------- */
  
@@ -565,18 +442,18 @@ Last-Update: 2026-12-14
 +        TRUE, TRUE, 0);
 +    GtkWidget *off = tile(_("Shut Down"), "system-shutdown-symbolic", 2, TRUE, &o);
 +    gtk_box_pack_start(GTK_BOX(row), off, TRUE, TRUE, 0);
- 
++
 +    GtkWidget *bottom = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 +    GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
 +    gtk_box_pack_end(GTK_BOX(bottom), cancel, FALSE, FALSE, 0);
 +    gtk_box_pack_start(GTK_BOX(box), bottom, FALSE, FALSE, 0);
-+
+ 
 +    gtk_widget_show_all(o.win);
 +    gtk_widget_grab_focus(off);
      overlay_end(&o);
      switch (o.response) {
      case 6: return ACT_SUSPEND;
-@@ -495,8 +602,10 @@
+@@ -495,8 +602,10 @@ int main(int argc, char *argv[]) {
          }
      }
  
@@ -590,7 +467,7 @@ Last-Update: 2026-12-14
      /* nothing is lost on a lock or a suspend: no confirmation */
 --- a/mon/src/cocon-mon.c
 +++ b/mon/src/cocon-mon.c
-@@ -1293,12 +1293,15 @@
+@@ -1293,12 +1293,15 @@ static void build_window(GtkApplication *app) {
      gtk_widget_set_name(g_win, "cocon-mon");
  
      gtk_css_provider_load_from_data(css,
@@ -612,3 +489,126 @@ Last-Update: 2026-12-14
      gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
          GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
      g_object_unref(css);
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -619,29 +619,23 @@ static gboolean task_shown(Task *t) {
+                          || t->desktop == 0xFFFFFFFF);
+ }
+ 
+-static void on_desk_clicked(GtkButton *b, gpointer u) {
+-    (void)b;
+-    desk_switch(GPOINTER_TO_UINT(u));
+-}
+-
++/* Activities indicator, as GNOME's: one dot per desktop inside the
++ * Activities button, the current one a wider pill. The dots are not
++ * buttons: a click anywhere on the button opens the overview, where the
++ * desktops are switched (scrolling over it switches too). */
+ static void desks_fill(Panel *p) {
+     GList *kids = gtk_container_get_children(GTK_CONTAINER(p->desks));
+     for (GList *l = kids; l; l = l->next)
+         gtk_widget_destroy(l->data);
+     g_list_free(kids);
+-    if (g_ndesks < 2) { gtk_widget_hide(p->desks); return; }
+-    for (unsigned long d = 0; d < g_ndesks && d < 32; d++) {
+-        GtkWidget *b = gtk_button_new();
+-        gtk_widget_set_can_focus(b, FALSE);
+-        gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+-        GtkStyleContext *c = gtk_widget_get_style_context(b);
++    unsigned long n = MAX(g_ndesks, 1);
++    for (unsigned long d = 0; d < n && d < 32; d++) {
++        GtkWidget *dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++        gtk_widget_set_valign(dot, GTK_ALIGN_CENTER);
++        GtkStyleContext *c = gtk_widget_get_style_context(dot);
+         gtk_style_context_add_class(c, "desk");
+-        if (d == g_cur_desk) gtk_style_context_add_class(c, "current");
+-        char *tip = g_strdup_printf(_("Desktop %lu"), d + 1);
+-        gtk_widget_set_tooltip_text(b, tip);
+-        g_free(tip);
+-        g_signal_connect(b, "clicked", G_CALLBACK(on_desk_clicked), GUINT_TO_POINTER(d));
+-        gtk_box_pack_start(GTK_BOX(p->desks), b, FALSE, FALSE, 0);
++        if (d == g_cur_desk || n == 1) gtk_style_context_add_class(c, "current");
++        gtk_box_pack_start(GTK_BOX(p->desks), dot, FALSE, FALSE, 0);
+     }
+     gtk_widget_show_all(p->desks);
+ }
+@@ -2452,6 +2446,9 @@ static gboolean on_bat_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
+ 
+ static GtkWidget *bat_area(void) {
+     GtkWidget *da = gtk_drawing_area_new();
++    /* no X window of its own: it would take the clicks meant for the
++     * status button around it (a click on the battery did nothing) */
++    gtk_widget_set_has_window(da, FALSE);
+     gtk_widget_set_size_request(da, 26, 16);
+     gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+     g_signal_connect(da, "draw", G_CALLBACK(on_bat_draw), NULL);
+@@ -2774,17 +2771,6 @@ static GtkWidget *flat_image(const char *name) {
+     return img;
+ }
+ 
+-static GtkWidget *icon_button(const char *icon, const char *tip, GCallback cb) {
+-    GtkWidget *b = gtk_button_new();
+-    GtkWidget *img = flat_image(icon);
+-    gtk_container_add(GTK_CONTAINER(b), img);
+-    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
+-    gtk_widget_set_can_focus(b, FALSE);
+-    gtk_widget_set_tooltip_text(b, tip);
+-    g_signal_connect(b, "clicked", cb, NULL);
+-    return b;
+-}
+-
+ /* ---------- system tray (XEmbed) ---------- */
+ 
+ /* freedesktop System Tray 0.3: own _NET_SYSTEM_TRAY_S<n>, embed the icons
+@@ -3535,11 +3521,18 @@ static void panel_build(int i, GdkMonitor *mon) {
+     GtkWidget *start = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+     gtk_widget_set_margin_start(start, EDGE_PX);   /* off the screen edge */
+     gtk_container_add(GTK_CONTAINER(sev), start);
+-    gtk_box_pack_start(GTK_BOX(start),
+-        icon_button("cocon-dash", _("Activities"), G_CALLBACK(on_dash)), FALSE, FALSE, 0);
++    /* Activities: the desktop dots in one button, as GNOME's (the app
++     * grid is on the dock) */
++    GtkWidget *act = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(act), GTK_RELIEF_NONE);
++    gtk_widget_set_can_focus(act, FALSE);
++    gtk_widget_set_tooltip_text(act, _("Activities"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(act), "activities");
++    g_signal_connect(act, "clicked", G_CALLBACK(on_dash), NULL);
+     p->desks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+     gtk_style_context_add_class(gtk_widget_get_style_context(p->desks), "desks");
+-    gtk_box_pack_start(GTK_BOX(start), p->desks, FALSE, FALSE, 0);
++    gtk_container_add(GTK_CONTAINER(act), p->desks);
++    gtk_box_pack_start(GTK_BOX(start), act, FALSE, FALSE, 0);
+     p->tasks = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+     /* every window button the width of the widest (TITLE_CHARS at most),
+      * equal shares when short of room. Not width_chars on the label: it
+@@ -3565,6 +3558,7 @@ static void panel_build(int i, GdkMonitor *mon) {
+                                               GTK_ICON_SIZE_MENU);
+     gtk_image_set_pixel_size(GTK_IMAGE(p->dnd_img), 14);
+     p->dot = gtk_drawing_area_new();
++    gtk_widget_set_has_window(p->dot, FALSE);   /* clicks go to the clock */
+     gtk_widget_set_size_request(p->dot, 14, 14);
+     gtk_widget_set_valign(p->dot, GTK_ALIGN_CENTER);
+     g_signal_connect(p->dot, "draw", G_CALLBACK(on_dot_draw), NULL);
+@@ -3679,8 +3673,8 @@ static gboolean theme_css(gpointer u) {
+         "#cocon-panel button.task.active { background: rgba(%d,%d,%d,0.16); }"
+         "#cocon-panel button.task.minimized label { color: rgba(%d,%d,%d,0.55); }"
+         "#cocon-panel button.task.urgent { background: rgba(%d,%d,%d,0.55); }"
+-        "#cocon-panel button.desk { background: rgba(%d,%d,%d,0.35); }"
+-        "#cocon-panel button.desk.current { background: rgb(%d,%d,%d); min-width: 18px; }"
++        "#cocon-panel .desks .desk { background: rgba(%d,%d,%d,0.35); }"
++        "#cocon-panel .desks .desk.current { background: rgb(%d,%d,%d); min-width: 22px; }"
+         "#cocon-panel-cal { background: rgb(%d,%d,%d); border: 1px solid rgba(%d,%d,%d,0.15); border-radius: %dpx; }"
+         "#cocon-panel-cal .day.today { background: rgb(%d,%d,%d); color: #ffffff; }"
+         "#cocon-panel-cal .day.other, #cocon-panel-cal .week,"
+@@ -3713,8 +3707,8 @@ static void css_init(void) {
+         "#cocon-panel button { padding: 0 6px; margin: 2px 1px; min-height: 0;"
+         " border: none; box-shadow: none; background: none; border-radius: 6px; }"
+         "#cocon-panel button.task { padding: 0 8px; }"
+-        "#cocon-panel .desks { margin: 0 6px; }"
+-        "#cocon-panel button.desk { min-width: 8px; min-height: 8px; padding: 0;"
++        "#cocon-panel button.activities { padding: 0 8px; border-radius: 99px; }"
++        "#cocon-panel .desks .desk { min-width: 8px; min-height: 8px; padding: 0;"
+         " margin: 0 3px; border-radius: 99px; }"
+         "#cocon-panel button.clock { padding: 0 12px; }"
+         "#cocon-panel button.clock.right { padding: 0 8px; }"
