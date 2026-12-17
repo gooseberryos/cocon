@@ -27,3 +27,6 @@
 0032-gnome-activities-power-dialog.patch
 0033-leave-dialog-panel-button-super-a.patch
 0034-polkit-agent.patch
+0035-ctrl-battery-clamp.patch
+0036-dash-wallpaper-without-icons.patch
+0037-window-snap.patch

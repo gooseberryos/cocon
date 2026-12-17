@@ -1,0 +1,868 @@
+Description: cocon-gestures: window snapping, as in GNOME
+ A window dragged to the top of the screen is maximized; to the left or
+ right edge it fills that half of the monitor's work area. A translucent
+ preview shows where while the button is held. XInput 2.1 raw button and
+ motion events arrive during the window manager's move grab; the frame
+ position is checked every 40 ms while button 1 is held. A half-screen
+ window dragged away gets its size from before; a maximized window dragged
+ by its title bar is un-maximized under the pointer (Openbox 3.6 does not
+ move maximized windows).
+ .
+ New one-shot mode for key bindings: cocon-gestures --snap left|right|up|down
+ acts on the active window (up maximizes, left/right fill a half, the
+ opposite arrow on a half or down gives back the size from before).
+ The size before snapping is kept on the window: _COCON_RESTORE_GEOMETRY
+ (frame x, frame y, client width, client height) and _COCON_SNAP (1 left,
+ 2 right). Halves allow for the window's resize steps (terminals).
+ .
+ get_cardinal() now reads WINDOW properties too (_NET_ACTIVE_WINDOW).
+ The daemon no longer exits without XInput 2.4: gestures need 2.4, drag
+ snapping 2.1. Links with Xrandr for the monitors.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/gestures/README.md
++++ b/gestures/README.md
+@@ -1,6 +1,10 @@
+ # cocon-gestures
+ 
+-Touchpad swipe gestures for the Cocon session, like GNOME's:
++Touchpad swipe gestures and window snapping for the Cocon session, like
++GNOME's.
++
++## Swipes
++
+ 
+ | Swipe (3 or 4 fingers) | Action |
+ |---|---|
+@@ -11,15 +15,36 @@ Touchpad swipe gestures for the Cocon session, like GNOME's:
+ It reads XInput 2.4 gesture events, which X.Org 21.1 and later deliver with
+ the libinput driver. A passive grab of swipe gestures on the root window
+ brings every swipe to it; pinch gestures and two-finger scrolling stay with
+-the applications. Without XInput 2.4 it exits quietly.
++the applications. Without XInput 2.4 there are no gestures.
++
++## Window snapping
++
++| Action | Result |
++|---|---|
++| drag a window to the top of the screen | maximize |
++| drag a window to the left / right edge | fill that half of the monitor |
++| drag a half-screen window away | its size from before |
++| `cocon-gestures --snap up` | maximize the active window |
++| `cocon-gestures --snap left` / `right` | that half; the other side brings back the size from before |
++| `cocon-gestures --snap down` | a maximized or half-screen window gets its size from before |
++
++While a window is held at an edge, a translucent preview shows where it will
++go. Halves and the maximized size are the monitor's part of the work area
++(`_NET_WORKAREA`), so panels and docks stay visible. Dragging uses XInput 2.1
++raw events, which arrive while the window manager grabs the pointer for the
++move. The size before snapping is kept on the window in
++`_COCON_RESTORE_GEOMETRY` (frame x, frame y, client width, client height);
++`_COCON_SNAP` is 1 for the left half and 2 for the right half. Windows that
++cannot be resized are left alone. Bind `--snap` to keys in the window
++manager (Gooseberry uses Super+arrows).
+ 
+ Started at login by `/etc/xdg/autostart/cocon-gestures.desktop` (Cocon
+-session only). `COCON_GESTURES_DEBUG=1 cocon-gestures` prints each gesture.
++session only). `COCON_GESTURES_DEBUG=1 cocon-gestures` prints each gesture and snap.
+ 
+ ## Build
+ 
+ ```sh
+-cd src && make        # needs libx11-dev and libxi-dev
++cd src && make        # needs libx11-dev, libxi-dev and libxrandr-dev
+ ```
+ 
+ ## License
+--- a/gestures/data/cocon-gestures.desktop
++++ b/gestures/data/cocon-gestures.desktop
+@@ -2,8 +2,8 @@
+ Type=Application
+ Name=Touchpad Gestures
+ Name[fr]=Gestes du pavé tactile
+-Comment=Three-finger swipes: switch desktops, open the overview
+-Comment[fr]=Balayages à trois doigts : changer de bureau, ouvrir la vue d'ensemble
++Comment=Touchpad swipes and window snapping: switch desktops, open the overview, half screen
++Comment[fr]=Balayages du pavé tactile et fenêtres aimantées : changer de bureau, vue d'ensemble, demi-écran
+ Icon=input-touchpad
+ Exec=cocon-gestures
+ OnlyShowIn=Cocon;
+--- a/gestures/src/Makefile
++++ b/gestures/src/Makefile
+@@ -4,8 +4,8 @@
+ 
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+-CFLAGS  += $(shell pkg-config --cflags x11 xi)
+-LIBS    := $(shell pkg-config --libs x11 xi) -lm
++CFLAGS  += $(shell pkg-config --cflags x11 xi xrandr)
++LIBS    := $(shell pkg-config --libs x11 xi xrandr) -lm
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin
+--- a/gestures/src/cocon-gestures.c
++++ b/gestures/src/cocon-gestures.c
+@@ -1,4 +1,5 @@
+-/* cocon-gestures - touchpad swipe gestures for the Cocon session.
++/* cocon-gestures - touchpad swipe gestures and window snapping for the
++ * Cocon session.
+  *
+  * Three- and four-finger swipes, read as XInput 2.4 gesture events
+  * (X.Org 21.1 or later with the libinput driver):
+@@ -9,37 +10,66 @@
+  *
+  * A passive grab of swipe gestures on the root window brings every swipe
+  * here, whatever the window under the pointer selects. Pinch gestures and
+- * two-finger scrolling are not touched. Started by XDG autostart; exits
+- * quietly when the X server has no XInput 2.4.
++ * two-finger scrolling are not touched.
+  *
+- * COCON_GESTURES_DEBUG=1 prints each gesture on stderr.
++ * Window snapping, as in GNOME:
++ *   - a window dragged to the top of the screen is maximized, to the left
++ *     or right edge it fills that half of the monitor's work area; a
++ *     preview shows where while the button is held. XInput 2.1 raw events
++ *     reach us even while the window manager grabs the pointer for the
++ *     move. A half-screen window dropped elsewhere gets its size back.
++ *   - `cocon-gestures --snap left|right|up|down` (Super+arrows in the
++ *     Gooseberry Openbox setup) does the same to the active window: up
++ *     maximizes, left/right fill a half, the other arrow on a half or down
++ *     brings back the size and place it had before.
++ * The size before snapping is kept on the window, in _COCON_RESTORE_GEOMETRY
++ * (frame x, frame y, client width, client height) and _COCON_SNAP
++ * (1 left half, 2 right half).
++ *
++ * Started by XDG autostart. Without XInput 2.4 there are no gestures,
++ * without XInput 2.1 no drag snapping; Super+arrows always work.
++ *
++ * COCON_GESTURES_DEBUG=1 prints gestures and snaps on stderr.
+  *
+  * Copyright (C) 2026 Niyas C - BSD License
+  */
+ #include <X11/Xlib.h>
+ #include <X11/Xatom.h>
++#include <X11/Xutil.h>
+ #include <X11/extensions/XInput2.h>
++#include <X11/extensions/Xrandr.h>
+ #include <signal.h>
+ #include <spawn.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <math.h>
++#include <sys/select.h>
++#include <time.h>
+ 
+ extern char **environ;
+ 
+ /* accumulated movement (pixels, accelerated) that makes a swipe */
+ #define SWIPE_MIN 60.0
++/* how close to a screen edge (pixels) the pointer snaps a dragged window */
++#define EDGE 6
++
++enum { SNAP_NONE = 0, SNAP_LEFT = 1, SNAP_RIGHT = 2, SNAP_MAX = 3 };
+ 
+ static int debug;
+ 
+-static long get_cardinal(Display *d, Window root, const char *name, long def) {
++typedef struct { int x, y, w, h; } Rect;
++
++/* ---------- properties ---------- */
++
++/* one 32-bit value: a CARDINAL, or a WINDOW such as _NET_ACTIVE_WINDOW */
++static long get_cardinal(Display *d, Window w, const char *name, long def) {
+     Atom a = XInternAtom(d, name, False), type;
+     int format;
+     unsigned long n, after;
+     unsigned char *data = NULL;
+     long v = def;
+-    if (XGetWindowProperty(d, root, a, 0, 1, False, XA_CARDINAL, &type, &format,
++    if (XGetWindowProperty(d, w, a, 0, 1, False, AnyPropertyType, &type, &format,
+                            &n, &after, &data) == Success && data) {
+         if (n == 1 && format == 32) v = *(long *)data;
+         XFree(data);
+@@ -47,21 +77,70 @@ static long get_cardinal(Display *d, Window root, const char *name, long def) {
+     return v;
+ }
+ 
+-static void switch_desktop(Display *d, Window root, int step) {
+-    long n = get_cardinal(d, root, "_NET_NUMBER_OF_DESKTOPS", 1);
+-    long cur = get_cardinal(d, root, "_NET_CURRENT_DESKTOP", 0);
+-    long next = cur + step;
+-    if (next < 0 || next >= n) return; /* no wrap-around */
++/* up to max CARDINALs (or WINDOWs, ATOMs) of a property; returns how many */
++static int get_longs(Display *d, Window w, const char *name, Atom type, long *out, int max) {
++    Atom a = XInternAtom(d, name, False), t;
++    int format, got = 0;
++    unsigned long n, after;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(d, w, a, 0, max, False, type, &t, &format,
++                           &n, &after, &data) == Success && data) {
++        if (format == 32)
++            for (unsigned long i = 0; i < n && (int)i < max; i++)
++                out[got++] = ((long *)data)[i];
++        XFree(data);
++    }
++    return got;
++}
++
++static void set_longs(Display *d, Window w, const char *name, const long *v, int n) {
++    XChangeProperty(d, w, XInternAtom(d, name, False), XA_CARDINAL, 32,
++                    PropModeReplace, (const unsigned char *)v, n);
++}
++
++static void del_prop(Display *d, Window w, const char *name) {
++    XDeleteProperty(d, w, XInternAtom(d, name, False));
++}
++
++static int has_state(Display *d, Window w, const char *state) {
++    long atoms[32];
++    int n = get_longs(d, w, "_NET_WM_STATE", XA_ATOM, atoms, 32);
++    Atom want = XInternAtom(d, state, False);
++    for (int i = 0; i < n; i++)
++        if ((Atom)atoms[i] == want) return 1;
++    return 0;
++}
++
++static int is_maximized(Display *d, Window w) {
++    return has_state(d, w, "_NET_WM_STATE_MAXIMIZED_VERT") &&
++           has_state(d, w, "_NET_WM_STATE_MAXIMIZED_HORZ");
++}
++
++static void send_root(Display *d, Window w, const char *type, long l0, long l1,
++                      long l2, long l3, long l4) {
+     XEvent e;
+     memset(&e, 0, sizeof e);
+     e.xclient.type = ClientMessage;
+-    e.xclient.window = root;
+-    e.xclient.message_type = XInternAtom(d, "_NET_CURRENT_DESKTOP", False);
++    e.xclient.window = w;
++    e.xclient.message_type = XInternAtom(d, type, False);
+     e.xclient.format = 32;
+-    e.xclient.data.l[0] = next;
+-    e.xclient.data.l[1] = CurrentTime;
+-    XSendEvent(d, root, False,
++    e.xclient.data.l[0] = l0;
++    e.xclient.data.l[1] = l1;
++    e.xclient.data.l[2] = l2;
++    e.xclient.data.l[3] = l3;
++    e.xclient.data.l[4] = l4;
++    XSendEvent(d, DefaultRootWindow(d), False,
+                SubstructureRedirectMask | SubstructureNotifyMask, &e);
++}
++
++/* ---------- gestures ---------- */
++
++static void switch_desktop(Display *d, Window root, int step) {
++    long n = get_cardinal(d, root, "_NET_NUMBER_OF_DESKTOPS", 1);
++    long cur = get_cardinal(d, root, "_NET_CURRENT_DESKTOP", 0);
++    long next = cur + step;
++    if (next < 0 || next >= n) return; /* no wrap-around */
++    send_root(d, root, "_NET_CURRENT_DESKTOP", next, CurrentTime, 0, 0, 0);
+     XFlush(d);
+ }
+ 
+@@ -72,8 +151,503 @@ static void run_dash(const char *arg) {
+         perror("cocon-gestures: cocon-dash");
+ }
+ 
+-int main(void) {
++/* ---------- geometry ---------- */
++
++static int x_error;
++static int ignore_error(Display *d, XErrorEvent *e) {
++    (void)d; (void)e;
++    x_error = 1;
++    return 0;
++}
++
++/* the top-level window of the window manager that holds client w */
++static Window frame_of(Display *d, Window w) {
++    Window root, parent, *kids = NULL;
++    unsigned int n;
++    for (;;) {
++        if (!XQueryTree(d, w, &root, &parent, &kids, &n)) return w;
++        if (kids) XFree(kids);
++        if (parent == root || parent == None) return w;
++        w = parent;
++    }
++}
++
++/* the frame's place and size on the screen */
++static int frame_rect(Display *d, Window client, Rect *r) {
++    Window f = frame_of(d, client), root, child;
++    int x, y;
++    unsigned int w, h, bw, depth;
++    if (!XGetGeometry(d, f, &root, &x, &y, &w, &h, &bw, &depth)) return 0;
++    XTranslateCoordinates(d, f, root, 0, 0, &x, &y, &child);
++    r->x = x; r->y = y; r->w = (int)w; r->h = (int)h;
++    return 1;
++}
++
++/* left, right, top, bottom borders the window manager adds */
++static void extents(Display *d, Window client, long ext[4]) {
++    ext[0] = ext[1] = ext[2] = ext[3] = 0;
++    get_longs(d, client, "_NET_FRAME_EXTENTS", XA_CARDINAL, ext, 4);
++}
++
++static Rect intersect(Rect a, Rect b) {
++    Rect r;
++    r.x = a.x > b.x ? a.x : b.x;
++    r.y = a.y > b.y ? a.y : b.y;
++    int x2 = (a.x + a.w < b.x + b.w) ? a.x + a.w : b.x + b.w;
++    int y2 = (a.y + a.h < b.y + b.h) ? a.y + a.h : b.y + b.h;
++    r.w = x2 > r.x ? x2 - r.x : 0;
++    r.h = y2 > r.y ? y2 - r.y : 0;
++    return r;
++}
++
++/* the monitor at (px, py) and its part of the work area (without the top
++ * bar and the dock: _NET_WORKAREA of the current desktop) */
++static void monitor_at(Display *d, int px, int py, Rect *mon, Rect *area) {
++    Window root = DefaultRootWindow(d);
++    int scr = DefaultScreen(d);
++    Rect m = { 0, 0, DisplayWidth(d, scr), DisplayHeight(d, scr) };
++    int n = 0;
++    XRRMonitorInfo *mi = XRRGetMonitors(d, root, True, &n);
++    for (int i = 0; mi && i < n; i++)
++        if (px >= mi[i].x && px < mi[i].x + mi[i].width &&
++            py >= mi[i].y && py < mi[i].y + mi[i].height) {
++            m.x = mi[i].x; m.y = mi[i].y; m.w = mi[i].width; m.h = mi[i].height;
++            break;
++        }
++    if (mi) XRRFreeMonitors(mi);
++    long cur = get_cardinal(d, root, "_NET_CURRENT_DESKTOP", 0);
++    long wa[4 * 32];
++    int got = get_longs(d, root, "_NET_WORKAREA", XA_CARDINAL, wa, 4 * 32);
++    Rect a = m;
++    if (got >= 4) {
++        long i = (cur >= 0 && cur * 4 + 3 < got) ? cur * 4 : 0;
++        Rect w = { (int)wa[i], (int)wa[i + 1], (int)wa[i + 2], (int)wa[i + 3] };
++        a = intersect(m, w);
++        if (a.w < m.w / 2 || a.h < m.h / 2) a = m;   /* a strut of another monitor */
++    }
++    *mon = m;
++    *area = a;
++}
++
++/* the frame rectangle of a half (or the whole) of area */
++static Rect snap_rect(Rect a, int where) {
++    Rect r = a;
++    if (where == SNAP_LEFT) r.w = a.w / 2;
++    else if (where == SNAP_RIGHT) { r.x = a.x + a.w / 2; r.w = a.w - a.w / 2; }
++    return r;
++}
++
++/* move and resize the frame of client to r (NorthWest gravity: x, y is the
++ * frame's corner; the size is the client's, without the borders) */
++static void place(Display *d, Window client, Rect r) {
++    long ext[4];
++    extents(d, client, ext);
++    long w = r.w - ext[0] - ext[1], h = r.h - ext[2] - ext[3];
++    if (w < 1 || h < 1) return;
++    /* gravity 1 (NorthWest), x y w h given, source 2 (a pager) */
++    send_root(d, client, "_NET_MOVERESIZE_WINDOW",
++              1 | (0xF << 8) | (2 << 12), r.x, r.y, w, h);
++}
++
++static void set_maximized(Display *d, Window client, int on) {
++    send_root(d, client, "_NET_WM_STATE", on ? 1 : 0,
++              (long)XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_VERT", False),
++              (long)XInternAtom(d, "_NET_WM_STATE_MAXIMIZED_HORZ", False), 2, 0);
++}
++
++static void msleep(int ms) {
++    struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
++    nanosleep(&t, NULL);
++}
++
++/* unmaximize and wait (up to 0.5 s) until the window manager has done it */
++static void unmaximize(Display *d, Window client) {
++    set_maximized(d, client, 0);
++    XSync(d, False);
++    for (int i = 0; i < 25 && is_maximized(d, client); i++) {
++        msleep(20);
++        XSync(d, False);
++    }
++    msleep(30);
++}
++
++/* a window that can be snapped: a normal window that can be resized */
++static int snappable(Display *d, Window client) {
++    if (client == None) return 0;
++    long types[8];
++    int n = get_longs(d, client, "_NET_WM_WINDOW_TYPE", XA_ATOM, types, 8);
++    Atom normal = XInternAtom(d, "_NET_WM_WINDOW_TYPE_NORMAL", False);
++    if (n > 0 && (Atom)types[0] != normal) return 0;
++    if (has_state(d, client, "_NET_WM_STATE_FULLSCREEN")) return 0;
++    XSizeHints hints;
++    long supplied;
++    if (XGetWMNormalHints(d, client, &hints, &supplied) &&
++        (hints.flags & PMinSize) && (hints.flags & PMaxSize) &&
++        hints.min_width == hints.max_width && hints.min_height == hints.max_height)
++        return 0;
++    return 1;
++}
++
++/* the size steps of a window (terminals resize by whole characters) */
++static void size_steps(Display *d, Window client, int *iw, int *ih) {
++    XSizeHints hints;
++    long supplied;
++    *iw = *ih = 1;
++    if (XGetWMNormalHints(d, client, &hints, &supplied) && (hints.flags & PResizeInc)) {
++        if (hints.width_inc > 1) *iw = hints.width_inc;
++        if (hints.height_inc > 1) *ih = hints.height_inc;
++    }
++}
++
++/* the frame r is the place want, up to the window's size steps (the window
++ * manager rounds the size down to them) */
++static int fits(Display *d, Window client, Rect r, Rect want) {
++    int iw, ih;
++    size_steps(d, client, &iw, &ih);
++    return abs(r.x - want.x) <= 2 && abs(r.y - want.y) <= 2 &&
++           r.w <= want.w + 2 && r.w > want.w - iw - 2 &&
++           r.h <= want.h + 2 && r.h > want.h - ih - 2;
++}
++
++/* the half a window is in (SNAP_LEFT, SNAP_RIGHT) when it still has that
++ * place, or was maximized from it; a window moved or resized since is no
++ * longer snapped */
++static int snapped(Display *d, Window client, Rect area) {
++    long s = get_cardinal(d, client, "_COCON_SNAP", SNAP_NONE);
++    if (s != SNAP_LEFT && s != SNAP_RIGHT) return SNAP_NONE;
++    if (is_maximized(d, client)) return (int)s;   /* maximized from the half */
++    Rect r, want = snap_rect(area, (int)s);
++    if (!frame_rect(d, client, &r)) return SNAP_NONE;
++    if (!fits(d, client, r, want)) {
++        del_prop(d, client, "_COCON_SNAP");
++        del_prop(d, client, "_COCON_RESTORE_GEOMETRY");
++        return SNAP_NONE;
++    }
++    return (int)s;
++}
++
++/* keep the place and size to come back to: from r (the frame) */
++static void save_restore(Display *d, Window client, Rect r) {
++    long ext[4];
++    extents(d, client, ext);
++    long v[4] = { r.x, r.y, r.w - ext[0] - ext[1], r.h - ext[2] - ext[3] };
++    if (v[2] > 0 && v[3] > 0) set_longs(d, client, "_COCON_RESTORE_GEOMETRY", v, 4);
++}
++
++/* back to the saved place and size; at (x, y) when x >= 0 (a window
++ * dropped after a drag keeps the place it was dropped at) */
++static int restore(Display *d, Window client, int x, int y) {
++    long v[4];
++    if (get_longs(d, client, "_COCON_RESTORE_GEOMETRY", XA_CARDINAL, v, 4) != 4) return 0;
++    del_prop(d, client, "_COCON_RESTORE_GEOMETRY");
++    del_prop(d, client, "_COCON_SNAP");
++    long ext[4];
++    extents(d, client, ext);
++    Rect r = { x >= 0 ? x : (int)v[0], x >= 0 ? y : (int)v[1],
++               (int)(v[2] + ext[0] + ext[1]), (int)(v[3] + ext[2] + ext[3]) };
++    place(d, client, r);
++    return 1;
++}
++
++/* snap client to a half or maximize it; before is its frame before any
++ * snapping (saved to come back to) */
++static void snap_to(Display *d, Window client, int where, Rect area, Rect before) {
++    int was = snapped(d, client, area);
++    long have[4];
++    int saved = get_longs(d, client, "_COCON_RESTORE_GEOMETRY", XA_CARDINAL, have, 4) == 4;
++    if (where == SNAP_MAX) {
++        if (!was && !saved && !is_maximized(d, client)) save_restore(d, client, before);
++        set_maximized(d, client, 1);
++        return;
++    }
++    if (is_maximized(d, client)) {
++        unmaximize(d, client);
++        if (!saved) {
++            Rect r;
++            if (frame_rect(d, client, &r)) save_restore(d, client, r);
++        }
++    } else if (!was && !saved) {
++        save_restore(d, client, before);
++    }
++    long s = where;
++    set_longs(d, client, "_COCON_SNAP", &s, 1);
++    place(d, client, snap_rect(area, where));
++}
++
++/* Super+arrows: --snap left|right|up|down on the active window */
++static int snap_key(const char *dir) {
++    Display *d = XOpenDisplay(NULL);
++    if (!d) return 1;
++    XSetErrorHandler(ignore_error);
++    Window root = DefaultRootWindow(d);
++    Window client = (Window)get_cardinal(d, root, "_NET_ACTIVE_WINDOW", None);
++    Rect r, mon, area;
++    if (!snappable(d, client) || !frame_rect(d, client, &r)) { XCloseDisplay(d); return 0; }
++    monitor_at(d, r.x + r.w / 2, r.y + r.h / 2, &mon, &area);
++    int was = snapped(d, client, area);
++    int maxed = is_maximized(d, client);
++    if (debug) fprintf(stderr, "cocon-gestures: snap %s (snapped %d, maximized %d)\n", dir, was, maxed);
++    if (!strcmp(dir, "up")) {
++        if (!maxed) snap_to(d, client, SNAP_MAX, area, r);
++    } else if (!strcmp(dir, "down")) {
++        if (maxed) {
++            /* maximized from a half: back to the half; else to the size
++             * before (Openbox does not remember a half well) */
++            long half = get_cardinal(d, client, "_COCON_SNAP", SNAP_NONE);
++            unmaximize(d, client);
++            if (half == SNAP_LEFT || half == SNAP_RIGHT) place(d, client, snap_rect(area, (int)half));
++            else restore(d, client, -1, -1);
++        } else if (was) {
++            restore(d, client, -1, -1);
++        }
++    } else if (!strcmp(dir, "left") || !strcmp(dir, "right")) {
++        int side = !strcmp(dir, "left") ? SNAP_LEFT : SNAP_RIGHT;
++        if (!maxed && was && was != side) restore(d, client, -1, -1);
++        else if (maxed || was != side) snap_to(d, client, side, area, r);
++    } else {
++        fprintf(stderr, "cocon-gestures: --snap left|right|up|down\n");
++        XCloseDisplay(d);
++        return 2;
++    }
++    XSync(d, False);
++    XCloseDisplay(d);
++    return 0;
++}
++
++/* ---------- drag to an edge ---------- */
++
++static Window preview;          /* where the window will go */
++static Rect preview_at;
++
++static void preview_show(Display *d, Rect r) {
++    if (preview && r.x == preview_at.x && r.y == preview_at.y &&
++        r.w == preview_at.w && r.h == preview_at.h) return;
++    preview_at = r;
++    int scr = DefaultScreen(d);
++    Window root = RootWindow(d, scr);
++    int m = 8;   /* inset, as GNOME draws it */
++    r.x += m; r.y += m; r.w -= 2 * m; r.h -= 2 * m;
++    if (r.w < 1 || r.h < 1) return;
++    if (!preview) {
++        XVisualInfo vi;
++        XSetWindowAttributes a;
++        memset(&a, 0, sizeof a);
++        a.override_redirect = True;
++        unsigned long mask = CWOverrideRedirect | CWBackPixel | CWBorderPixel;
++        Visual *vis = DefaultVisual(d, scr);
++        int depth = DefaultDepth(d, scr);
++        if (XMatchVisualInfo(d, scr, 32, TrueColor, &vi)) {
++            /* translucent: the Gooseberry green at 30 %, premultiplied */
++            vis = vi.visual;
++            depth = 32;
++            a.colormap = XCreateColormap(d, root, vis, AllocNone);
++            mask |= CWColormap;
++            a.background_pixel = (0x4dUL << 24) | (0x0eUL << 16) | (0x22UL << 8) | 0x0fUL;
++            a.border_pixel = (0xb3UL << 24) | (0x21UL << 16) | (0x51UL << 8) | 0x23UL;
++        } else {
++            a.background_pixel = BlackPixel(d, scr);
++            a.border_pixel = WhitePixel(d, scr);
++        }
++        preview = XCreateWindow(d, root, r.x, r.y, (unsigned)r.w, (unsigned)r.h, 2, depth,
++                                InputOutput, vis, mask, &a);
++        /* a drag-and-drop type: no shadow, blur or rounded corners rules */
++        Atom dnd = XInternAtom(d, "_NET_WM_WINDOW_TYPE_DND", False);
++        XChangeProperty(d, preview, XInternAtom(d, "_NET_WM_WINDOW_TYPE", False), XA_ATOM, 32,
++                        PropModeReplace, (unsigned char *)&dnd, 1);
++        XStoreName(d, preview, "cocon-snap-preview");
++        XClassHint ch = { "cocon-snap-preview", "cocon-gestures" };
++        XSetClassHint(d, preview, &ch);
++    } else {
++        XMoveResizeWindow(d, preview, r.x, r.y, (unsigned)r.w, (unsigned)r.h);
++    }
++    XMapRaised(d, preview);
++    XFlush(d);
++}
++
++static void preview_hide(Display *d) {
++    if (preview) XUnmapWindow(d, preview);
++    preview_at.w = 0;
++    XFlush(d);
++}
++
++/* the client whose frame is the top-level window top */
++static Window client_of_frame(Display *d, Window top) {
++    long list[512];
++    int n = get_longs(d, DefaultRootWindow(d), "_NET_CLIENT_LIST", XA_WINDOW, list, 512);
++    for (int i = 0; i < n; i++)
++        if (frame_of(d, (Window)list[i]) == top) return (Window)list[i];
++    return None;
++}
++
++typedef struct {
++    int down;            /* button 1 held */
++    Window client;       /* the window under the pointer at the press */
++    Rect start;          /* its frame then */
++    int was_max;         /* it was maximized then (Openbox un-maximizes it on a move) */
++    int was_snap;        /* it was in a half then */
++    int px, py;          /* the pointer at the press */
++    int on_title;        /* the press was on the title bar */
++    int moving;          /* its frame moved, same size: a window move */
++    int zone;            /* SNAP_* the pointer is in now */
++    Rect area;           /* the work area of the monitor under the pointer */
++    struct timespec last;
++} Drag;
++
++static long ms_since(struct timespec *t) {
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return (now.tv_sec - t->tv_sec) * 1000 + (now.tv_nsec - t->tv_nsec) / 1000000;
++}
++
++static void drag_press(Display *d, Drag *g) {
++    Window root = DefaultRootWindow(d), r, child;
++    int rx, ry, wx, wy;
++    unsigned int mask;
++    memset(g, 0, sizeof *g);
++    g->down = 1;
++    if (!XQueryPointer(d, root, &r, &child, &rx, &ry, &wx, &wy, &mask) || child == None) return;
++    g->client = client_of_frame(d, child);
++    if (!snappable(d, g->client) || !frame_rect(d, g->client, &g->start)) {
++        g->client = None;
++        return;
++    }
++    Rect mon, area;
++    monitor_at(d, g->start.x + g->start.w / 2, g->start.y + g->start.h / 2, &mon, &area);
++    g->was_max = is_maximized(d, g->client);
++    g->was_snap = snapped(d, g->client, area);
++    long ext[4];
++    extents(d, g->client, ext);
++    g->px = rx;
++    g->py = ry;
++    g->on_title = ry >= g->start.y && ry < g->start.y + ext[2];
++    if (debug)
++        fprintf(stderr, "cocon-gestures: press on 0x%lx (maximized %d, half %d)\n",
++                g->client, g->was_max, g->was_snap);
++    clock_gettime(CLOCK_MONOTONIC, &g->last);
++}
++
++/* a maximized window dragged by its title bar: Openbox does not move it, so
++ * un-maximize it, give it its size from before under the pointer (at the
++ * same place across the title bar) and let Openbox move it from there */
++static void tear_off(Display *d, Drag *g, int px, int py) {
++    Window c = g->client;
++    long v[4], ext[4];
++    int saved = get_longs(d, c, "_COCON_RESTORE_GEOMETRY", XA_CARDINAL, v, 4) == 4;
++    double across = g->start.w > 0 ? (double)(g->px - g->start.x) / g->start.w : 0.5;
++    int down = g->py - g->start.y;
++    /* end the move Openbox began at the press: it would put back the
++     * maximized size when it ends (direction 11, _NET_WM_MOVERESIZE_CANCEL) */
++    send_root(d, c, "_NET_WM_MOVERESIZE", px, py, 11, 1, 2);
++    XSync(d, False);
++    unmaximize(d, c);
++    extents(d, c, ext);
++    Rect r;
++    if (saved) {
++        r.w = (int)(v[2] + ext[0] + ext[1]);
++        r.h = (int)(v[3] + ext[2] + ext[3]);
++    } else if (!frame_rect(d, c, &r)) {
++        return;
++    }
++    r.x = px - (int)(across * r.w);
++    r.y = py - down;
++    place(d, c, r);
++    del_prop(d, c, "_COCON_RESTORE_GEOMETRY");
++    del_prop(d, c, "_COCON_SNAP");
++    XSync(d, False);
++    /* _NET_WM_MOVERESIZE: x_root, y_root, direction 8 (move), button 1, source 2 */
++    send_root(d, c, "_NET_WM_MOVERESIZE", px, py, 8, 1, 2);
++    XFlush(d);
++    if (debug) fprintf(stderr, "cocon-gestures: torn off at %d,%d\n", r.x, r.y);
++    g->was_max = g->was_snap = 0;
++    frame_rect(d, c, &g->start);
++    g->moving = 1;
++}
++
++/* while the button is held: after pointer motion (at most every 25 ms), and
++ * every 40 ms (no motion events come while the pointer rests at an edge,
++ * or when it is warped) */
++static void drag_motion(Display *d, Drag *g, int now) {
++    if (!g->down || g->client == None || (!now && ms_since(&g->last) < 25)) return;
++    clock_gettime(CLOCK_MONOTONIC, &g->last);
++    Rect r;
++    if (!frame_rect(d, g->client, &r)) { g->client = None; preview_hide(d); return; }
++    if (!g->moving && g->was_max && g->on_title && is_maximized(d, g->client)) {
++        Window root = DefaultRootWindow(d), rr, child;
++        int px, py, wx, wy;
++        unsigned int mask;
++        if (XQueryPointer(d, root, &rr, &child, &px, &py, &wx, &wy, &mask) &&
++            abs(px - g->px) + abs(py - g->py) >= 12)
++            tear_off(d, g, px, py);
++        return;
++    }
++    if (!g->moving) {
++        /* moved with the same size: Openbox is moving it (not a resize,
++         * not a click inside the window); a maximized window is moved
++         * by un-maximizing it first */
++        if ((r.w == g->start.w && r.h == g->start.h && (r.x != g->start.x || r.y != g->start.y)) ||
++            (g->was_max && !is_maximized(d, g->client)))
++            g->moving = 1;
++        else
++            return;
++    }
++    Window root = DefaultRootWindow(d), rr, child;
++    int px, py, wx, wy;
++    unsigned int mask;
++    if (!XQueryPointer(d, root, &rr, &child, &px, &py, &wx, &wy, &mask)) return;
++    Rect mon, area;
++    monitor_at(d, px, py, &mon, &area);
++    int zone = SNAP_NONE;
++    if (py < area.y + EDGE)                    /* the top bar, or the screen's edge */
++        zone = SNAP_MAX;
++    else if (px < area.x + EDGE)               /* the dock's edge, or the screen's */
++        zone = SNAP_LEFT;
++    else if (px >= area.x + area.w - EDGE)
++        zone = SNAP_RIGHT;
++    if (debug && zone != g->zone)
++        fprintf(stderr, "cocon-gestures: pointer %d,%d zone %d\n", px, py, zone);
++    g->zone = zone;
++    g->area = area;
++    if (zone == SNAP_NONE) preview_hide(d);
++    else preview_show(d, snap_rect(area, zone));
++}
++
++static void drag_release(Display *d, Drag *g) {
++    drag_motion(d, g, 1);   /* where the pointer is at the release */
++    preview_hide(d);
++    if (g->down && g->client != None && g->moving) {
++        /* let the window manager end its move first */
++        XSync(d, False);
++        msleep(40);
++        if (g->zone != SNAP_NONE) {
++            if (debug) fprintf(stderr, "cocon-gestures: drop in zone %d\n", g->zone);
++            /* from a half or the maximized size to another place: the size
++             * saved before the first snap stays; else the size before the drag */
++            if (g->was_snap) del_prop(d, g->client, "_COCON_SNAP");
++            snap_to(d, g->client, g->zone, g->area, g->start);
++        } else if (g->was_snap) {
++            /* a half-screen window dragged away gets its size back, where dropped */
++            Rect r;
++            if (frame_rect(d, g->client, &r)) restore(d, g->client, r.x, r.y);
++            else del_prop(d, g->client, "_COCON_SNAP");
++        } else if (g->was_max) {
++            /* Openbox has given it back its size: nothing to restore later */
++            del_prop(d, g->client, "_COCON_RESTORE_GEOMETRY");
++        }
++        XFlush(d);
++    }
++    memset(g, 0, sizeof *g);
++}
++
++/* ---------- main ---------- */
++
++int main(int argc, char **argv) {
+     debug = getenv("COCON_GESTURES_DEBUG") != NULL;
++    if (argc == 3 && !strcmp(argv[1], "--snap"))
++        return snap_key(argv[2]);
++    if (argc > 1) {
++        fprintf(stderr, "usage: cocon-gestures [--snap left|right|up|down]\n");
++        return 2;
++    }
+     signal(SIGCHLD, SIG_IGN); /* no zombies from cocon-dash */
+ 
+     Display *d = XOpenDisplay(NULL);
+@@ -81,45 +655,81 @@ int main(void) {
+         fprintf(stderr, "cocon-gestures: cannot open the display\n");
+         return 1;
+     }
++    /* windows close while we look at them: their errors are not fatal */
++    XSetErrorHandler(ignore_error);
+     int xi_opcode, ev, err, major = 2, minor = 4;
+     if (!XQueryExtension(d, "XInputExtension", &xi_opcode, &ev, &err) ||
+-        XIQueryVersion(d, &major, &minor) != Success ||
+-        major < 2 || (major == 2 && minor < 4)) {
+-        if (debug) fprintf(stderr, "cocon-gestures: no XInput 2.4\n");
++        XIQueryVersion(d, &major, &minor) != Success || major < 2 ||
++        (major == 2 && minor < 1)) {
++        if (debug) fprintf(stderr, "cocon-gestures: no XInput 2.1\n");
+         return 0;
+     }
+     Window root = DefaultRootWindow(d);
++    int gestures = major > 2 || minor >= 4;
++    if (debug) fprintf(stderr, "cocon-gestures: XInput %d.%d\n", major, minor);
+ 
+-    unsigned char bits[XIMaskLen(XI_LASTEVENT)] = { 0 };
+-    XISetMask(bits, XI_GestureSwipeBegin);
+-    XISetMask(bits, XI_GestureSwipeUpdate);
+-    XISetMask(bits, XI_GestureSwipeEnd);
+-    XIEventMask mask = { XIAllMasterDevices, sizeof bits, bits };
+-    XIGrabModifiers mods = { XIAnyModifier, 0 };
+-    if (XIGrabSwipeGestureBegin(d, XIAllMasterDevices, root, XIGrabModeAsync,
+-                                XIGrabModeAsync, False, &mask, 1, &mods) != 0) {
+-        fprintf(stderr, "cocon-gestures: cannot grab swipe gestures\n");
+-        return 1;
++    if (gestures) {
++        unsigned char bits[XIMaskLen(XI_LASTEVENT)] = { 0 };
++        XISetMask(bits, XI_GestureSwipeBegin);
++        XISetMask(bits, XI_GestureSwipeUpdate);
++        XISetMask(bits, XI_GestureSwipeEnd);
++        XIEventMask mask = { XIAllMasterDevices, sizeof bits, bits };
++        XIGrabModifiers mods = { XIAnyModifier, 0 };
++        if (XIGrabSwipeGestureBegin(d, XIAllMasterDevices, root, XIGrabModeAsync,
++                                    XIGrabModeAsync, False, &mask, 1, &mods) != 0) {
++            fprintf(stderr, "cocon-gestures: cannot grab swipe gestures\n");
++            gestures = 0;
++        }
+     }
++    /* raw pointer events for dragging windows to the edges */
++    unsigned char raw[XIMaskLen(XI_LASTEVENT)] = { 0 };
++    XISetMask(raw, XI_RawButtonPress);
++    XISetMask(raw, XI_RawButtonRelease);
++    XISetMask(raw, XI_RawMotion);
++    XIEventMask rmask = { XIAllMasterDevices, sizeof raw, raw };
++    XISelectEvents(d, root, &rmask, 1);
+     XSync(d, False);
+ 
+     double dx = 0, dy = 0;
++    Drag drag;
++    memset(&drag, 0, sizeof drag);
+     for (;;) {
+         XEvent e;
++        if (drag.down && drag.client != None && !XPending(d)) {
++            fd_set fds;
++            FD_ZERO(&fds);
++            FD_SET(ConnectionNumber(d), &fds);
++            struct timeval tv = { 0, 40000 };
++            if (select(ConnectionNumber(d) + 1, &fds, NULL, NULL, &tv) == 0) {
++                drag_motion(d, &drag, 1);
++                continue;
++            }
++        }
+         XNextEvent(d, &e);
+         if (e.type != GenericEvent || e.xcookie.extension != xi_opcode ||
+             !XGetEventData(d, &e.xcookie))
+             continue;
+-        XIGestureSwipeEvent *g = e.xcookie.data;
+         switch (e.xcookie.evtype) {
++        case XI_RawButtonPress:
++            if (((XIRawEvent *)e.xcookie.data)->detail == 1) drag_press(d, &drag);
++            break;
++        case XI_RawButtonRelease:
++            if (((XIRawEvent *)e.xcookie.data)->detail == 1) drag_release(d, &drag);
++            break;
++        case XI_RawMotion:
++            drag_motion(d, &drag, 0);
++            break;
+         case XI_GestureSwipeBegin:
+             dx = dy = 0;
+             break;
+-        case XI_GestureSwipeUpdate:
++        case XI_GestureSwipeUpdate: {
++            XIGestureSwipeEvent *g = e.xcookie.data;
+             dx += g->delta_x;
+             dy += g->delta_y;
+             break;
++        }
+         case XI_GestureSwipeEnd: {
++            XIGestureSwipeEvent *g = e.xcookie.data;
+             int fingers = g->detail;
+             int cancelled = g->flags & XIGestureSwipeEventCancelled;
+             if (debug)

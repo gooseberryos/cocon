@@ -1,0 +1,30 @@
+Description: cocon-ctrl: battery percent at most 100
+ Some laptops report a capacity above 100 % when the battery is full
+ (101 and 102 % on an HP Laptop 15s), and the quick settings showed it as
+ is. The panel already clamps it; cocon-ctrl now does too, also for the
+ COCON_CTRL_TEST_BAT test value.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -1084,7 +1084,7 @@ static BatInfo bat_info(void) {
+     const char *tb = getenv("COCON_CTRL_TEST_BAT");
+     if (tb && *tb) {
+         b.present = TRUE;
+-        b.pct = atoi(tb);
++        b.pct = CLAMP(atoi(tb), 0, 100);
+         strcpy(b.status, "Discharging");
+         return b;
+     }
+@@ -1092,7 +1092,8 @@ static BatInfo bat_info(void) {
+     if (!cap)
+         return b;
+     b.present = TRUE;
+-    b.pct = atoi(cap);
++    /* the kernel says 101 or 102 % on some laptops when full (HP 15s) */
++    b.pct = CLAMP(atoi(cap), 0, 100);
+     g_free(cap);
+     char *st = read_first_line("/sys/class/power_supply/BAT0/status");
+     if (st) {

@@ -1,0 +1,122 @@
+Description: cocon-dash: no desktop icons behind the overview and the app grid
+ The overview's dimmed background and the desktop previews were the
+ picture of the desktop window, so they showed the desktop icons; the app
+ grid reused it once the overview had opened. They now take the wallpaper
+ alone: the root pixmap cocon-files publishes (_XROOTPMAP_ID, drawn per
+ monitor by the desktop's own code), cut to the monitor, else the
+ wallpaper file as before.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-17
+---
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -776,9 +776,9 @@ static GdkPixbuf *desk_preview(long desk, long cur, long *list, unsigned long n,
+ }
+ 
+ /* The wallpaper from its file, scaled to fill the monitor (centered
+- * crop), when there is no desktop window to take its picture from (no
+- * cocon-files desktop, or it is not mapped yet): the overview then still
+- * shows the dimmed wallpaper instead of a flat dark background. The
++ * crop), when there is no root pixmap to take it from (no cocon-files
++ * desktop, or it has not drawn yet): the overview then still shows the
++ * dimmed wallpaper instead of a flat dark background. The
+  * user's choice (files.conf [desktop] wallpaper), else the flavor's dark
+  * wallpaper (the overview is always dark). */
+ static GdkPixbuf *wallpaper_from_file(int w, int h) {
+@@ -810,19 +810,70 @@ static GdkPixbuf *wallpaper_from_file(int w, int h) {
+     return out;
+ }
+ 
++/* The wallpaper as the desktop shows it, without the desktop icons: the
++ * root pixmap cocon-files publishes for pseudo-transparency
++ * (_XROOTPMAP_ID, drawn per monitor by the same code as the desktop),
++ * cut to monitor m. NULL when there is none (another desktop program, or
++ * cocon-files not started yet). */
++static GdkPixbuf *wallpaper_from_root(const GdkRectangle *m) {
++    Display *d = xdpy();
++    GdkDisplay *gd = gdk_display_get_default();
++    Atom a = XInternAtom(d, "_XROOTPMAP_ID", True);
++    if (a == None || m->width <= 0 || m->height <= 0)
++        return NULL;
++    Atom type;
++    int fmt;
++    unsigned long n, after;
++    unsigned char *data = NULL;
++    Pixmap pm = None;
++    if (XGetWindowProperty(d, DefaultRootWindow(d), a, 0, 1, False, XA_PIXMAP,
++                           &type, &fmt, &n, &after, &data) == Success && data) {
++        if (type == XA_PIXMAP && fmt == 32 && n == 1)
++            pm = *(Pixmap *)data;
++        XFree(data);
++    }
++    if (pm == None)
++        return NULL;
++    GdkPixbuf *pb = NULL;
++    int scr = DefaultScreen(d);
++    Window r;
++    int x, y;
++    unsigned int w, h, bw, depth;
++    gdk_x11_display_error_trap_push(gd);
++    if (XGetGeometry(d, pm, &r, &x, &y, &w, &h, &bw, &depth)
++        && depth == (unsigned int)DefaultDepth(d, scr)
++        && m->x >= 0 && m->y >= 0
++        && m->x + m->width <= (int)w && m->y + m->height <= (int)h) {
++        cairo_surface_t *src = cairo_xlib_surface_create(d, pm, DefaultVisual(d, scr), w, h);
++        pb = gdk_pixbuf_get_from_surface(src, m->x, m->y, m->width, m->height);
++        cairo_surface_destroy(src);
++        XSync(d, False);
++    }
++    if (gdk_x11_display_error_trap_pop(gd) && pb) {
++        g_object_unref(pb);
++        pb = NULL;
++    }
++    return pb;
++}
++
++/* The background picture of the overview, the app grid and the desktop
++ * previews: the wallpaper without the desktop icons (the picture of the
++ * desktop window had them), from the root pixmap, else from its file. */
++static GdkPixbuf *wallpaper_picture(const GdkRectangle *m) {
++    GdkPixbuf *pb = wallpaper_from_root(m);
++    return pb ? pb : wallpaper_from_file(m->width, m->height);
++}
++
+ /* the desktop strip: a preview per desktop, the current one ringed */
+ static void overview_desks(long cur, long count, long *list, unsigned long n, Window self) {
+     GList *kids = gtk_container_get_children(GTK_CONTAINER(g_desks));
+     for (GList *l = kids; l; l = l->next) gtk_widget_destroy(l->data);
+     g_list_free(kids);
+-    /* the wallpaper: the picture of the desktop window (cocon-files) */
++    /* the wallpaper, without the desktop icons */
+     GdkRectangle m;
+     monitor_geom(&m);
+-    for (unsigned long i = 0; i < n && !g_ov_wall; i++)
+-        if (prop_has_atom((Window)list[i], "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP"))
+-            g_ov_wall = window_snapshot_size((Window)list[i], m.width, m.height);
+     if (!g_ov_wall)
+-        g_ov_wall = wallpaper_from_file(m.width, m.height);
++        g_ov_wall = wallpaper_picture(&m);
+     GdkPixbuf *wall = g_ov_wall;
+     for (long i = 0; i < count; i++) {
+         GdkPixbuf *pb = desk_preview(i, cur, list, n, self, wall);
+@@ -1801,16 +1852,14 @@ static void on_theme_changed(GObject *o, GParamSpec *p, gpointer data) {
+ 
+ /* The background of the overview and the app grid, under the widgets:
+  * the wallpaper, dimmed, so the windows' pictures and the app icons stand
+- * out and the real windows stay hidden. The overview takes the picture of
+- * the desktop window (overview_desks); the app grid, opened first, reads
+- * the wallpaper file. Without a wallpaper picture it is a plain dark
+- * color. */
++ * out and the real windows stay hidden: wallpaper_picture(), without the
++ * desktop icons. Without a wallpaper picture it is a plain dark color. */
+ static gboolean on_win_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
+     (void)u;
+     if (!gtk_style_context_has_class(gtk_widget_get_style_context(w), "ov"))
+         return FALSE;
+     if (!g_ov_wall && g_mon_rect.width > 0)
+-        g_ov_wall = wallpaper_from_file(g_mon_rect.width, g_mon_rect.height);
++        g_ov_wall = wallpaper_picture(&g_mon_rect);
+     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
+     if (g_ov_wall) {
+         /* the wallpaper as on the monitor: the dash covers only the work
