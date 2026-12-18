@@ -1,0 +1,207 @@
+Description: cocon-files: org.freedesktop.FileManager1, show in folder
+ Firefox (Show in Folder in the downloads list), Chromium and Electron
+ apps such as VS Code (Reveal in File Manager) ask the file manager over
+ D-Bus to show a file. Nothing answered, so they fell back to opening the
+ folder with nothing selected.
+ .
+ The user's instance (not root's) now owns org.freedesktop.FileManager1
+ on the session bus. ShowItems opens each file's folder with the file
+ selected and scrolled to: the most recently used window showing that
+ folder is reused, else a new one opens; a file not loaded yet (just
+ downloaded) is selected once its row arrives. ShowFolders opens the
+ folders, ShowItemProperties reveals the file and opens Properties. The
+ startup id from the caller raises the window.
+ .
+ A D-Bus service file (under its own name, so it never clashes with
+ Nautilus's) starts cocon-files --gapplication-service when no instance
+ runs; the instance then waits 10 s for the call. Another file manager
+ that owns the name first keeps it.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-18
+---
+--- a/files/CHANGELOG.md
++++ b/files/CHANGELOG.md
+@@ -1,6 +1,11 @@
+ # cocon-files changelog
+ 
+ ## [Unreleased]
++- Show in folder from other apps: cocon-files answers the freedesktop
++  `org.freedesktop.FileManager1` D-Bus interface (ShowItems, ShowFolders,
++  ShowItemProperties), D-Bus activatable. Firefox's downloads list and
++  Reveal in File Manager (VS Code, Chromium) open the folder with the
++  file selected, where they opened it with nothing selected.
+ - Spanish translation (es).
+ - Sidebar: no second line along the window edge (the viewport around the
+   places column was framed), visible since the themes pad CSD windows.
+--- /dev/null
++++ b/files/data/org.slitaz.cocon.files.FileManager1.service
+@@ -0,0 +1,3 @@
++[D-BUS Service]
++Name=org.freedesktop.FileManager1
++Exec=/usr/bin/cocon-files --gapplication-service
+--- a/files/README.md
++++ b/files/README.md
+@@ -14,6 +14,7 @@
+ └── data/
+     ├── cocon-files.desktop
+     ├── cocon-files-desktop.desktop  <- autostart entry for --desktop
++    ├── org.slitaz.cocon.files.FileManager1.service  <- D-Bus activation
+     └── icons/hicolor/... <- orange folder on the cocon dark tile (SVG + PNG)
+ ```
+ 
+@@ -46,6 +47,14 @@
+   after 0.5 s, conflict dialog (Skip, Keep Both, Replace / Merge,
+   Apply to all). A cross-filesystem move deletes each source only once
+   it is copied.
++- Show in folder from other apps (Firefox's downloads, Reveal in File
++  Manager in VS Code and Chromium, ...): the freedesktop
++  `org.freedesktop.FileManager1` D-Bus interface. ShowItems opens the
++  file's folder with the file selected and scrolled to, in the window
++  already showing that folder if there is one; ShowFolders opens the
++  folders; ShowItemProperties also opens Properties. D-Bus starts
++  cocon-files when it is not running; another file manager that owns
++  the name first (Nautilus, Thunar) keeps it.
+ 
+ ## USB drives
+ 
+Binary files ../files.orig/src/cocon-files and files/src/cocon-files differ
+--- a/files/src/cocon-files.c
++++ b/files/src/cocon-files.c
+@@ -6733,6 +6733,104 @@
+     "#cocon-files treeview.view:drop(active) { border: 2px solid #f09609;"
+     "  border-radius: 4px; }";
+ 
++/* ---------- org.freedesktop.FileManager1 ---------- */
++
++/* Firefox (Show in Folder), Chromium and Electron apps such as VS Code
++ * (Reveal in File Manager) ask the file manager over D-Bus to show a
++ * file; with no one to answer they open its folder, nothing selected.
++ * https://www.freedesktop.org/wiki/Specifications/file-manager-interface/ */
++
++#define FM1_ARGS "<arg type='as' name='URIs' direction='in'/>" \
++                 "<arg type='s' name='StartupId' direction='in'/>"
++static const char fm1_xml[] =
++    "<node><interface name='org.freedesktop.FileManager1'>"
++    "<method name='ShowFolders'>" FM1_ARGS "</method>"
++    "<method name='ShowItems'>" FM1_ARGS "</method>"
++    "<method name='ShowItemProperties'>" FM1_ARGS "</method>"
++    "</interface></node>";
++
++/* the window last used that shows dir, not the desktop */
++static Win *fm1_win_at(GFile *dir) {
++    for (GList *l = gtk_application_get_windows(app); l; l = l->next)
++        for (GList *k = wins; k; k = k->next) {
++            Win *w = k->data;
++            if (w->window == l->data && !w->desktop && w->dir && g_file_equal(w->dir, dir))
++                return w;
++        }
++    return NULL;
++}
++
++static Win *fm1_folder(GFile *f) {
++    Win *w = fm1_win_at(f);
++    return w ? w : win_new(f);
++}
++
++/* f's folder, f selected */
++static Win *fm1_reveal(GFile *f) {
++    GFile *dir = g_file_get_parent(f);
++    if (!dir)       /* "/" */
++        return fm1_folder(f);
++    char *name = g_file_get_basename(f);
++    Win *w = fm1_win_at(dir);
++    if (!w)
++        w = win_new(dir);
++    else if (!w->loading && select_name(w, name))
++        g_clear_pointer(&name, g_free);
++    else if (!w->loading)
++        load_dir(w);    /* a file just made, not reported by the monitor yet */
++    if (name) {         /* selected once its row is loaded */
++        g_free(w->select_after);
++        w->select_after = name;
++    }
++    g_object_unref(dir);
++    return w;
++}
++
++static void fm1_call(GDBusConnection *c, const char *sender, const char *path,
++                     const char *iface, const char *method, GVariant *params,
++                     GDBusMethodInvocation *inv, gpointer data) {
++    (void)c;
++    (void)sender;
++    (void)path;
++    (void)iface;
++    (void)data;
++    const char **uris = NULL, *sid = NULL;
++    g_variant_get(params, "(^a&s&s)", &uris, &sid);
++    for (int i = 0; uris[i]; i++) {
++        GFile *f = g_file_new_for_commandline_arg(uris[i]);
++        Win *w = strcmp(method, "ShowFolders") == 0 ? fm1_folder(f) : fm1_reveal(f);
++        /* the launcher's time stamp: the window is raised, not just flagged */
++        if (sid && *sid)
++            gtk_window_set_startup_id(GTK_WINDOW(w->window), sid);
++        gtk_window_present(GTK_WINDOW(w->window));
++        if (strcmp(method, "ShowItemProperties") == 0) {
++            GList *one = g_list_append(NULL, f);
++            show_properties(w, one);
++            g_list_free(one);
++        }
++        g_object_unref(f);
++    }
++    g_free(uris);
++    g_dbus_method_invocation_return_value(inv, NULL);
++}
++
++/* Taken by the user's instance only, not when another file manager
++ * (Nautilus, Thunar) has it. Started by D-Bus when not running:
++ * data/org.slitaz.cocon.files.FileManager1.service. */
++static void fm1_init(void) {
++    static const GDBusInterfaceVTable vt = { fm1_call, NULL, NULL, { 0 } };
++    GDBusConnection *c = g_application_get_dbus_connection(G_APPLICATION(app));
++    if (as_root || !c)
++        return;
++    GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(fm1_xml, NULL);
++    if (node && g_dbus_connection_register_object(c, "/org/freedesktop/FileManager1",
++                                                  node->interfaces[0], &vt, NULL, NULL, NULL))
++        g_bus_own_name_on_connection(c, "org.freedesktop.FileManager1",
++                                     G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
++    if (node)
++        g_dbus_node_info_unref(node);
++}
++
+ static void a_desktop(GSimpleAction *a, GVariant *v, gpointer d) {
+     (void)a;
+     (void)v;
+@@ -6780,6 +6878,11 @@
+     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+         GTK_STYLE_PROVIDER(p), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+     g_object_unref(p);
++    /* started by D-Bus (--gapplication-service): stay for the call, the
++     * window it opens then keeps the instance */
++    if (g_application_get_flags(a) & G_APPLICATION_IS_SERVICE)
++        g_application_set_inactivity_timeout(a, 10000);
++    fm1_init();
+ }
+ 
+ static void app_activate(GApplication *a) {
+--- a/files/src/Makefile
++++ b/files/src/Makefile
+@@ -33,6 +33,9 @@
+ 	install -Dm644 ../data/cocon-trash.desktop $(DESTDIR)$(DATADIR)/applications/cocon-trash.desktop
+ 	install -Dm644 ../data/cocon-terminal.desktop $(DESTDIR)$(DATADIR)/applications/cocon-terminal.desktop
+ 	install -Dm644 ../data/cocon-files-desktop.desktop $(DESTDIR)/etc/xdg/autostart/cocon-files-desktop.desktop
++	install -d $(DESTDIR)$(DATADIR)/dbus-1/services
++	sed 's|/usr/bin/|$(BINDIR)/|' ../data/org.slitaz.cocon.files.FileManager1.service \
++		> $(DESTDIR)$(DATADIR)/dbus-1/services/org.slitaz.cocon.files.FileManager1.service
+ 	install -Dm644 ../data/icons/hicolor/scalable/apps/cocon-files.svg $(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/cocon-files.svg
+ 	for s in 22 24 32 48; do \
+ 		install -Dm644 ../data/icons/hicolor/$$s\x$$s/apps/cocon-files.png $(DESTDIR)$(DATADIR)/icons/hicolor/$$s\x$$s/apps/cocon-files.png; \
+@@ -44,6 +47,7 @@
+ 		$(DESTDIR)$(DATADIR)/applications/cocon-trash.desktop \
+ 		$(DESTDIR)$(DATADIR)/applications/cocon-terminal.desktop \
+ 		$(DESTDIR)/etc/xdg/autostart/cocon-files-desktop.desktop \
++		$(DESTDIR)$(DATADIR)/dbus-1/services/org.slitaz.cocon.files.FileManager1.service \
+ 		$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/cocon-files.svg \
+ 		$(DESTDIR)$(LOCALEDIR)/*/LC_MESSAGES/cocon-files.mo
+ 	for s in 22 24 32 48; do \

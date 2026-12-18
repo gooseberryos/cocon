@@ -1,3 +1,14 @@
+cocon (0~hg20261215.r259-3) unstable; urgency=medium
+
+  * New patch 0038: cocon-files answers org.freedesktop.FileManager1 on the
+    session bus (ShowItems, ShowFolders, ShowItemProperties) and is D-Bus
+    activatable for it. Show in Folder in Firefox's downloads and Reveal in
+    File Manager in VS Code or Chromium open the folder with the file
+    selected, as with Nautilus, where they opened the folder with nothing
+    selected.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Fri, 18 Dec 2026 22:10:00 +0530
+
 cocon (0~hg20261215.r259-2) unstable; urgency=medium
 
   * New patch 0035: cocon-ctrl shows the battery at 100 % at most (the
