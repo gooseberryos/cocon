@@ -1,0 +1,822 @@
+Description: cocon-lock and cocon-dm: one look, clearer field, status
+ Lock screen (cocon-lock):
+  - the full name alone under the circle, the login when there is none
+  - the field: dark glass with a visible edge, a blinking caret (10 s
+    after a key, then steady), a chevron at its right end as the login
+    screen's (a click on it is Enter), the dots a little apart
+  - messages at the date's size; the field shakes after a wrong password;
+    "Caps Lock is on" also under "Wrong password" (sent upstream alone)
+  - the clock as the panel's: 12-hour when the locale uses it and
+    panel.conf has no [clock] 24h=true; the date month first in such
+    locales (en_US), not in C/POSIX
+  - top right: the battery charge (system batteries, not a mouse's) and
+    the keyboard layout when there are several, updated on XKB group and
+    indicator events
+ Login screen (cocon-dm): no card behind the fields; the fields as the
+ lock's (dark glass, visible edge, accent ring when focused, red ring on
+ the field an error is about, cleared when typing); the password centred;
+ the lock's clock, date and message sizes; a shake after an error;
+ "Checking..." no longer red; the same 12-hour rule from
+ /etc/xdg/cocon/panel.conf and the same date order.
+ .
+ No new translatable strings.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: partly (Caps Lock line: SliTazOS/cocon)
+Last-Update: 2026-12-20
+---
+--- a/lock/CHANGELOG.md
++++ b/lock/CHANGELOG.md
+@@ -1,6 +1,18 @@
+ # CHANGELOG — cocon-lock
+ 
+ ## [Unreleased]
++- Look, as the login screen: the full name alone under the circle; the
++  field a dark glass with a visible edge, a blinking caret (10 s after a
++  key, then steady) and a chevron at its right end (a click on it is
++  Enter); the dots a little apart; messages at the date's size; the
++  field shakes after a wrong password. "Caps Lock is on" also shows
++  under "Wrong password", the likely reason for it.
++- Clock as the panel's: 12-hour when the locale uses it and panel.conf
++  has no `[clock] 24h=true`; the date month first in such locales
++  (en_US: "Sunday, December 20").
++- Top right: the battery charge (system batteries only), and the
++  keyboard layout ("US", "DE") when there are several, following
++  layout switches and Caps Lock as they happen (XKB events).
+ - Accent color of cocon-ctrl (`ctrl.conf`, `[theme] accent`), read as
+   the user after root is dropped; a dark accent is drawn lighter.
+ - Autostart entry (cocon-lock-watch): `X-Cocon-Respawn=true`,
+--- a/lock/src/cocon-lock.c
++++ b/lock/src/cocon-lock.c
+@@ -25,8 +25,10 @@
+ #define _GNU_SOURCE
+ #include <crypt.h>
+ #include <ctype.h>
++#include <dirent.h>
+ #include <fcntl.h>
+ #include <grp.h>
++#include <langinfo.h>
+ #include <libintl.h>
+ #include <locale.h>
+ #include <poll.h>
+@@ -36,6 +38,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <sys/wait.h>
+ #include <time.h>
+ #include <unistd.h>
+@@ -99,6 +102,17 @@
+ static time_t wait_until;       /* keys ignored until then */
+ static time_t last_input;
+ static int hidden, checking, wrong, caps;
++static int h12;                 /* 12-hour clock, as the panel shows it */
++static const char *date_fmt = "%A %-d %B";
++static int xkb_event = -1;
++static char layout[8];          /* "US" when several layouts, else "" */
++static int shake_dx;            /* field offset while it shakes */
++static int caret_on = 1;
++static long long next_blink;    /* ms, CLOCK_MONOTONIC */
++static int arrow_x, arrow_y, arrow_w, arrow_h;  /* in monitor coords */
++
++#define BLINK_MS      500
++#define BLINK_STOP    10    /* s after the last key: the caret stays on */
+ 
+ static void die(const char *fmt, ...) {
+     va_list ap;
+@@ -137,11 +151,9 @@
+     if (!pw)
+         return E_NOUSER;
+     size_t n = strcspn(pw->pw_gecos ? pw->pw_gecos : "", ",");
+-    /* "Full Name (login)", or the login alone */
+-    if (n && n < 64 && (strncmp(pw->pw_gecos, pw->pw_name, n) ||
+-                        pw->pw_name[n]))
+-        snprintf(who, sizeof who, "%.*s (%.32s)", (int)n, pw->pw_gecos,
+-                 pw->pw_name);
++    /* the full name, or the login when there is none */
++    if (n && n < 64)
++        snprintf(who, sizeof who, "%.*s", (int)n, pw->pw_gecos);
+     else
+         snprintf(who, sizeof who, "%s", pw->pw_name);
+     initial[0] = toupper((unsigned char)pw->pw_name[0]);
+@@ -225,6 +237,56 @@
+     return found;
+ }
+ 
++/* KEY in [SECTION] of PATH, the raw value, into out (n bytes) */
++static int conf_value(const char *path, const char *section, const char *key,
++                      char *out, size_t n) {
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return 0;
++    char line[256], head[64];
++    snprintf(head, sizeof head, "[%s]", section);
++    size_t kl = strlen(key);
++    int in = 0, found = 0;
++    while (fgets(line, sizeof line, f)) {
++        line[strcspn(line, "\r\n")] = 0;
++        if (line[0] == '[')
++            in = !strcmp(line, head);
++        else if (in && !strncmp(line, key, kl) && line[kl] == '=' && n) {
++            size_t l = strlen(line + kl + 1);
++            if (l >= n)
++                l = n - 1;
++            memcpy(out, line + kl + 1, l);
++            out[l] = 0;
++            found = 1;
++        }
++    }
++    fclose(f);
++    return found;
++}
++
++/* The clock as the panel shows it: [clock] 24h= of panel.conf (the
++ * user's, else the system's), else the locale's time format. The date
++ * month first where the locale writes dates month first (en_US). */
++static void clock_read(void) {
++    char v[16] = "", path[512];
++    struct passwd *pw = getpwuid(getuid());
++    int set = 0;
++    if (pw && pw->pw_dir) {
++        snprintf(path, sizeof path, "%s/.config/cocon/panel.conf", pw->pw_dir);
++        set = conf_value(path, "clock", "24h", v, sizeof v);
++    }
++    if (!set)
++        set = conf_value("/etc/xdg/cocon/panel.conf", "clock", "24h", v, sizeof v);
++    int h24 = set && (!strcasecmp(v, "true") || !strcmp(v, "1"));
++    const char *t = nl_langinfo(T_FMT);
++    h12 = !h24 && t && (strstr(t, "%p") || strstr(t, "%r") || strstr(t, "%I")
++                        || strstr(t, "%l"));
++    const char *d = nl_langinfo(D_FMT), *lt = setlocale(LC_TIME, NULL);
++    if (d && !strncmp(d, "%m", 2) && lt && strcmp(lt, "C") && strcmp(lt, "POSIX")
++        && strncmp(lt, "C.", 2))
++        date_fmt = "%A, %B %-d";
++}
++
+ /* The accent of the theme: cocon-ctrl saves the user's choice in
+  * ctrl.conf ([theme] accent=#rrggbb), else the flavor's dark accent
+  * (/etc/xdg/cocon/theme.conf, accent-dark), else the SliTaz orange. Read
+@@ -540,6 +602,148 @@
+     return c;
+ }
+ 
++static long long now_ms(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++static int read_line(const char *dir, const char *name, char *out, size_t n) {
++    char path[512];
++    snprintf(path, sizeof path, "%s/%s", dir, name);
++    FILE *f = fopen(path, "r");
++    if (!f)
++        return 0;
++    int ok = fgets(out, n, f) != NULL;
++    fclose(f);
++    if (ok)
++        out[strcspn(out, "\n")] = 0;
++    return ok;
++}
++
++/* The system batteries (not a mouse's: scope Device), their mean charge.
++ * Read again after 30 s at most. 0 without a battery. */
++static int battery(int *pct, int *charging) {
++    static time_t when;
++    static int have, p, c;
++    time_t now = time(NULL);
++    if (when && now - when < 30) {
++        *pct = p;
++        *charging = c;
++        return have;
++    }
++    when = now;
++    have = p = c = 0;
++    DIR *dd = opendir("/sys/class/power_supply");
++    if (dd) {
++        struct dirent *de;
++        int sum = 0;
++        while ((de = readdir(dd))) {
++            char dir[300], v[32];
++            if (de->d_name[0] == '.')
++                continue;
++            snprintf(dir, sizeof dir, "/sys/class/power_supply/%s", de->d_name);
++            if (!read_line(dir, "type", v, sizeof v) || strcmp(v, "Battery"))
++                continue;
++            if (read_line(dir, "scope", v, sizeof v) && !strcmp(v, "Device"))
++                continue;
++            if (!read_line(dir, "capacity", v, sizeof v))
++                continue;
++            int n = atoi(v);
++            sum += n < 0 ? 0 : n > 100 ? 100 : n;
++            have++;
++            if (read_line(dir, "status", v, sizeof v) && !strcmp(v, "Charging"))
++                c = 1;
++        }
++        closedir(dd);
++        if (have)
++            p = sum / have;
++    }
++    *pct = p;
++    *charging = c;
++    return have;
++}
++
++/* From an XKB symbols name ("pc+us+in(eng):2+inet(evdev)+group(...)"),
++ * the short name of GROUP's layout ("US") into out when there are several
++ * layouts, else "". sym is modified. */
++static void layout_parse(char *sym, int group, char *out, size_t n) {
++    static const char *skip[] = { "pc", "inet", "group", "ctrl", "compose",
++        "terminate", "level3", "level5", "lv3", "lv5", "keypad", "capslock",
++        "altwin", "eurosign", "nbsp", "kpdl", "srvrkeys", "shift", "japan",
++        "korean", "rupeesign", "numpad", NULL };
++    char codes[XkbNumKbdGroups][4] = { "" };
++    int groups = 0;
++    char *save = NULL;
++    out[0] = 0;
++    for (char *tok = strtok_r(sym, "+", &save); tok; tok = strtok_r(NULL, "+", &save)) {
++        int g = 0;
++        char *colon = strchr(tok, ':');
++        if (colon) {
++            g = atoi(colon + 1) - 1;
++            *colon = 0;
++        }
++        tok[strcspn(tok, "(")] = 0;
++        int skipped = !*tok;
++        for (int i = 0; skip[i] && !skipped; i++)
++            skipped = !strcmp(tok, skip[i]);
++        if (skipped || g < 0 || g >= XkbNumKbdGroups)
++            continue;
++        for (int i = 0; i < 3 && tok[i]; i++)
++            codes[g][i] = toupper((unsigned char)tok[i]);
++        if (g + 1 > groups)
++            groups = g + 1;
++    }
++    if (groups > 1 && group >= 0 && group < groups)
++        snprintf(out, n, "%s", codes[group]);
++}
++
++/* The layout shown at the top right, from the server's keymap */
++static void layout_update(void) {
++    layout[0] = 0;
++    XkbStateRec st;
++    if (xkb_event < 0 || XkbGetState(dpy, XkbUseCoreKbd, &st) != Success)
++        return;
++    XkbDescPtr kb = XkbAllocKeyboard();
++    if (!kb)
++        return;
++    if (XkbGetNames(dpy, XkbSymbolsNameMask, kb) == Success && kb->names
++        && kb->names->symbols) {
++        char *sym = XGetAtomName(dpy, kb->names->symbols);
++        if (sym) {
++            layout_parse(sym, st.group, layout, sizeof layout);
++            XFree(sym);
++        }
++    }
++    XkbFreeKeyboard(kb, 0, True);
++}
++
++/* Top right: the keyboard layout when there are several, the battery. */
++static void draw_status(XftDraw *d, Picture pic, int W) {
++    int sh = font_small->ascent + font_small->descent;
++    int x = W - 28, y = 22;
++    int pct, chg;
++    if (battery(&pct, &chg)) {
++        char t[16];
++        snprintf(t, sizeof t, "%d%%", pct);
++        x -= text_width(font_small, t);
++        XftDrawStringUtf8(d, &col[C_FG], font_small, x, y + font_small->ascent,
++                          (const FcChar8 *)t, strlen(t));
++        int bw = 24, bh = 12, bx = x - 8 - 2 - bw, by = y + (sh - bh) / 2;
++        round_fill(pic, &col[C_FG], 0.9, bx, by, bw, bh, 3, 1.5);
++        round_fill(pic, &col[C_FG], 0.9, bx + bw, by + 3, 2, bh - 6, 1, 0);
++        const XftColor *fc = chg ? &col[C_ACCENT] :
++                             pct <= 10 ? &col[C_ERROR] : &col[C_FG];
++        round_fill(pic, fc, 1.0, bx + 3, by + 3, (bw - 6) * pct / 100, bh - 6, 1, 0);
++        x = bx - 20;
++    }
++    if (*layout) {
++        x -= text_width(font_small, layout);
++        XftDrawStringUtf8(d, &col[C_FG], font_small, x, y + font_small->ascent,
++                          (const FcChar8 *)layout, strlen(layout));
++    }
++}
++
+ /* The primary monitor, drawn whole: the background, the clock and the
+  * date; unless the prompt is hidden, the user's initial in a circle, the
+  * name, the password field and one line of messages under it. */
+@@ -561,12 +765,14 @@
+     int dh = font_date->ascent + font_date->descent;
+     int bh = font_big->ascent + font_big->descent;
+     int sh = font_small->ascent + font_small->descent;
++    int mh = dh;                /* messages: the date's size */
+     int av = 88, fw = 300, fh = 40;
+     if (fw > W - 40)
+         fw = W - 40;
+-    /* clock block alone when hidden, else clock + prompt, centred */
+-    int block = ch + 4 + dh;
+-    int prompt = 40 + av + 14 + bh + 16 + fh + 10 + sh;
++    /* clock block alone when hidden, else clock + prompt, centred; room
++     * for two message lines so nothing moves when one appears */
++    int block = ch + 8 + dh;
++    int prompt = 40 + av + 14 + bh + 16 + fh + 10 + 2 * mh + 4;
+     int y = (H - block - (hidden ? 0 : prompt)) / 2;
+     if (y < 0)
+         y = 0;
+@@ -577,14 +783,18 @@
+     localtime_r(&now, &tm);
+     last_min = tm.tm_min;
+     char buf[128];
+-    strftime(buf, sizeof buf, "%H:%M", &tm);
++    if (!strftime(buf, sizeof buf, h12 ? "%-l:%M %p" : "%H:%M", &tm))
++        *buf = '\0';
+     draw_text(d, font_clock, &col[C_FG], cx, y, buf);
+-    y += ch + 4;
+-    if (!strftime(buf, sizeof buf, "%A %-d %B", &tm))
++    y += ch + 8;
++    if (!strftime(buf, sizeof buf, date_fmt, &tm))
+         *buf = '\0';
+     draw_text(d, font_date, &col[C_DIM], cx, y, buf);
+     y += dh + 40;
+ 
++    draw_status(d, pic, W);
++    arrow_w = 0;
++
+     if (!hidden) {
+         /* the initial in a circle of the accent */
+         round_fill(pic, &col[C_AVATAR], 1.0, cx - av / 2, y, av, av, av / 2.0, 0);
+@@ -597,50 +807,90 @@
+         draw_text(d, font_big, &col[C_FG], cx, y, who);
+         y += bh + 16;
+ 
+-        int fx = cx - fw / 2, fy = y;
+-        round_fill(pic, &col[C_FIELD], 0.72, fx, fy, fw, fh, 10, 0);
++        /* the field, as the login screen's: dark glass, a visible edge,
++         * the accent while typing, red after a wrong password */
++        int fx = cx - fw / 2 + shake_dx, fy = y, fcx = cx + shake_dx;
++        round_fill(pic, &col[C_FIELD], 0.80, fx, fy, fw, fh, 10, 0);
+         if (wrong || plen)
+             round_fill(pic, wrong ? &col[C_ERROR] : &col[C_ACCENT], 1.0,
+                        fx, fy, fw, fh, 10, 2);
+         else
+-            round_fill(pic, &col[C_FG], 0.18, fx, fy, fw, fh, 10, 1);
++            round_fill(pic, &col[C_FG], 0.35, fx, fy, fw, fh, 10, 1);
++
++        /* a chevron at the right end, as the login screen's go-next
++         * icon: Enter, or a click on it */
++        int aw = fh;
++        {
++            const XftColor *ac = plen ? &col[C_FG] : &col[C_DIM];
++            int ax = fx + fw - aw / 2 - 3, ay = fy + fh / 2;
++            XPointDouble up[4] = { { ax - 3, ay - 7 }, { ax - 1, ay - 7 },
++                                   { ax + 5, ay + 1 }, { ax + 3, ay + 1 } };
++            XPointDouble dn[4] = { { ax + 3, ay - 1 }, { ax + 5, ay - 1 },
++                                   { ax - 1, ay + 7 }, { ax - 3, ay + 7 } };
++            XRenderColor rc = ac->color;
++            Picture fill = XRenderCreateSolidFill(dpy, &rc);
++            XRenderCompositeDoublePoly(dpy, PictOpOver, fill, pic,
++                XRenderFindStandardFormat(dpy, PictStandardA8), 0, 0, 0, 0, up, 4, 0);
++            XRenderCompositeDoublePoly(dpy, PictOpOver, fill, pic,
++                XRenderFindStandardFormat(dpy, PictStandardA8), 0, 0, 0, 0, dn, 4, 0);
++            XRenderFreePicture(dpy, fill);
++        }
++        arrow_x = fx + fw - aw;
++        arrow_y = fy;
++        arrow_w = aw;
++        arrow_h = fh;
+ 
+-        int ty = fy + (fh - sh) / 2;
++        int ty = fy + (fh - sh) / 2, caret_x;
+         if (!plen) {
+-            draw_text(d, font_small, &col[C_DIM], cx, ty, _("Password"));
++            const char *ph = _("Password");
++            draw_text(d, font_small, &col[C_DIM], fcx, ty, ph);
++            caret_x = fcx - text_width(font_small, ph) / 2 - 4;
+         } else {
+-            /* one dot per character, as many as fit */
+-            int dot = text_width(font_small, "\xe2\x97\x8f");
+-            int n = utf8_len(pass, plen), max = (fw - sh) / (dot ? dot : 1);
+-            char dots[PASS_MAX * 3 + 1];
+-            int k = 0;
+-            for (int i = 0; i < n && i < max && i < PASS_MAX; i++) {
+-                memcpy(dots + k, "\xe2\x97\x8f", 3);
+-                k += 3;
+-            }
+-            dots[k] = '\0';
+-            draw_text(d, font_small, &col[C_FG], cx, ty, dots);
++            /* one dot per character, a little apart, as many as fit
++             * between the arrow and its mirror on the left */
++            const char *dot = "\xe2\x97\x8f";
++            int dw = text_width(font_small, dot), gap = 3;
++            int n = utf8_len(pass, plen), max = (fw - 2 * aw) / (dw + gap);
++            if (n > max)
++                n = max;
++            int total = n * dw + (n > 0 ? (n - 1) * gap : 0);
++            int x0 = fcx - total / 2;
++            for (int i = 0; i < n; i++)
++                XftDrawStringUtf8(d, &col[C_FG], font_small, x0 + i * (dw + gap),
++                                  ty + font_small->ascent, (const FcChar8 *)dot, 3);
++            caret_x = x0 + total + 4;
+         }
++        if (caret_on && !checking)
++            XftDrawRect(d, &col[C_FG], caret_x, fy + 10, 2, fh - 20);
+ 
++        /* first line: the state; second line: Caps Lock under an error,
++         * the likely reason for it */
+         char msg[160] = "";
+         XftColor *mc = &col[C_DIM];
++        int err = 0;
+         if (checking) {
+             snprintf(msg, sizeof msg, "%s", _("Checking..."));
+         } else if (wrong && now < wait_until) {
+             snprintf(msg, sizeof msg, _("Wrong password, wait %d s"),
+                      (int)(wait_until - now));
+             mc = &col[C_ERROR];
++            err = 1;
+         } else if (wrong) {
+             snprintf(msg, sizeof msg, "%s", _("Wrong password"));
+             mc = &col[C_ERROR];
++            err = 1;
+         } else if (caps) {
+             snprintf(msg, sizeof msg, "%s", _("Caps Lock is on"));
+             mc = &col[C_ACCENT];
+         } else if (*live_pass) {
+             snprintf(msg, sizeof msg, _("Live system: the password is %s"), live_pass);
+         }
++        int my = fy + fh + 10;
+         if (*msg)
+-            draw_text(d, font_small, mc, cx, fy + fh + 10, msg);
++            draw_text(d, font_date, mc, cx, my, msg);
++        if (err && caps)
++            draw_text(d, font_date, &col[C_ACCENT], cx, my + mh + 4,
++                      _("Caps Lock is on"));
+     }
+ 
+     XCopyArea(dpy, pm, w0, gc, 0, 0, W, H, mon_x, mon_y);
+@@ -734,6 +984,7 @@
+     char accent[8], accent_light[8];
+     accent_read(accent, accent_light);
+     lock_conf_read();
++    clock_read();
+     ppm_load();
+     const char *names[C_N] = { COL_BG, COL_FIELD, COL_FG, COL_DIM,
+                                accent_light, COL_ERROR, accent };
+@@ -751,6 +1002,17 @@
+     if (im)
+         xic = XCreateIC(im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                         XNClientWindow, w0, XNFocusWindow, w0, NULL);
++    /* layout switches and Caps Lock, whatever key changed them */
++    int xop, xerr, xmaj = XkbMajorVersion, xmin = XkbMinorVersion;
++    if (XkbQueryExtension(dpy, &xop, &xkb_event, &xerr, &xmaj, &xmin)) {
++        XkbSelectEventDetails(dpy, XkbUseCoreKbd, XkbStateNotify,
++                              XkbGroupStateMask, XkbGroupStateMask);
++        XkbSelectEvents(dpy, XkbUseCoreKbd, XkbIndicatorStateNotifyMask,
++                        XkbIndicatorStateNotifyMask);
++    } else {
++        xkb_event = -1;
++    }
++    layout_update();
+     update_caps();
+ }
+ 
+@@ -773,6 +1035,16 @@
+ 
+ /* ---- input ------------------------------------------------------ */
+ 
++/* a wrong password: the field shakes, as a head saying no (0.2 s) */
++static void shake(void) {
++    static const int dx[] = { -14, 12, -9, 6, -3, 0 };
++    for (size_t i = 0; i < sizeof dx / sizeof *dx; i++) {
++        shake_dx = dx[i];
++        draw();
++        usleep(35000);
++    }
++}
++
+ static int try_unlock(void) {
+     checking = 1;
+     draw();
+@@ -795,6 +1067,7 @@
+         delay = DELAY_MAX;
+     wait_until = time(NULL) + delay;
+     wrong = 1;
++    shake();
+     /* keys typed while crypt() ran are dropped */
+     XEvent e;
+     while (XCheckMaskEvent(dpy, KeyPressMask | KeyReleaseMask, &e))
+@@ -817,6 +1090,8 @@
+ 
+     last_input = time(NULL);
+     hidden = 0;
++    caret_on = 1;
++    next_blink = now_ms() + BLINK_MS;
+     update_caps();
+     if (time(NULL) < wait_until) {
+         wipe(buf, sizeof buf);
+@@ -875,6 +1150,7 @@
+ static void event_loop(void) {
+     struct pollfd pfd = { ConnectionNumber(dpy), POLLIN, 0 };
+     last_input = time(NULL);
++    next_blink = now_ms() + BLINK_MS;
+     draw();
+     for (;;) {
+         while (XPending(dpy)) {
+@@ -886,14 +1162,31 @@
+                 screen_changed(&ev);
+                 continue;
+             }
++            if (xkb_event >= 0 && ev.type == xkb_event) {
++                layout_update();
++                update_caps();
++                draw();
++                continue;
++            }
+             switch (ev.type) {
+             case KeyPress:
+                 if (key_press(&ev.xkey))
+                     return;
+                 draw();
+                 break;
+-            case MotionNotify:
+             case ButtonPress:
++                if (!hidden && arrow_w) {
++                    int bx = ev.xbutton.x_root - mon_x, by = ev.xbutton.y_root - mon_y;
++                    if (bx >= arrow_x && bx < arrow_x + arrow_w &&
++                        by >= arrow_y && by < arrow_y + arrow_h) {
++                        if (try_unlock())
++                            return;
++                        draw();
++                        break;
++                    }
++                }
++                /* fall through */
++            case MotionNotify:
+                 if (hidden) {
+                     hidden = 0;
+                     draw();
+@@ -911,7 +1204,24 @@
+                 break;
+             }
+         }
+-        poll(&pfd, 1, 1000);
++        /* the caret blinks for BLINK_STOP s after a key, then stays on */
++        int blinking = !hidden && time(NULL) - last_input < BLINK_STOP;
++        int timeout = 1000;
++        if (blinking) {
++            long long t = next_blink - now_ms();
++            timeout = t < 0 ? 0 : t < 1000 ? (int)t : 1000;
++        }
++        poll(&pfd, 1, timeout);
++        if (!hidden && time(NULL) - last_input < BLINK_STOP) {
++            if (now_ms() >= next_blink) {
++                caret_on = !caret_on;
++                next_blink = now_ms() + BLINK_MS;
++                draw();
++            }
++        } else if (!caret_on) {
++            caret_on = 1;
++            draw();
++        }
+         time_t now = time(NULL);
+         struct tm tm;
+         localtime_r(&now, &tm);
+--- a/dm/CHANGELOG.md
++++ b/dm/CHANGELOG.md
+@@ -1,6 +1,15 @@
+ # cocon-dm changelog
+ 
+ ## [Unreleased]
++- Login screen as the lock screen: no card behind the user and password
++  fields; the fields dark glass with a visible edge, an accent ring when
++  focused and a red one on the field an error is about, cleared when
++  typing; the password centred; the clock, date and messages at the lock
++  screen's sizes; the fields shake after an error. "Checking…" is no
++  longer red.
++- Clock: 12-hour when the locale uses it and /etc/xdg/cocon/panel.conf
++  has no `[clock] 24h=true`; an untranslated date is month first in such
++  locales (en_US).
+ - User avatar: show `~/.face` / `~/.face.icon` in the greeter card,
+   decoded scaled to the avatar size and masked to a circle; falls back to
+   the initial (PR #2 by retux). The greeter runs as root: the file is
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
+@@ -29,6 +29,7 @@
+ #include <glib/gi18n.h>
+ #include <gdk/gdkx.h>
+ #include <X11/XKBlib.h>
++#include <langinfo.h>
+ #include <locale.h>
+ #include <crypt.h>
+ #include <shadow.h>
+@@ -328,11 +329,20 @@
+     char *sfg = theme_color(ctx, "selected_fg_color", "#1a1c20");
+     char *css = g_strdup_printf(
+         "#cocon-dm { background-color: %s; }\n"
+-        "#cocon-dm .clock { font-size: 76px; font-weight: 300; }\n"
+-        "#cocon-dm .date { font-size: 17px; opacity: 0.7; }\n"
+-        "#cocon-dm .card { background-color: %s; border-radius: 18px;"
+-        "  border: 1px solid alpha(%s, 0.08); padding: 28px 34px;"
+-        "  box-shadow: 0 10px 36px alpha(black, 0.28); }\n"
++        /* as the lock screen (cocon-lock): same sizes, no card, the
++         * fields dark glass with a visible edge */
++        "#cocon-dm .clock { font-size: 56pt; font-weight: 300; }\n"
++        "#cocon-dm .date { font-size: 14pt; opacity: 0.7; }\n"
++        "#cocon-dm .card { background: none; border: none; box-shadow: none;"
++        "  padding: 0; }\n"
++        "#cocon-dm .card entry { min-height: 40px; background-color: alpha(%s, 0.80);"
++        "  background-image: none; border: 1px solid alpha(%s, 0.35);"
++        "  box-shadow: none; }\n"
++        "#cocon-dm .card entry:focus { border-color: %s;"
++        "  box-shadow: inset 0 0 0 1px %s; }\n"
++        "#cocon-dm .card entry.wrong { border-color: #e5534b;"
++        "  box-shadow: inset 0 0 0 1px #e5534b; }\n"
++        "#cocon-dm label.msg { font-size: 14pt; background: none; border: none; }\n"
+         "#cocon-dm .avatar { background-color: %s; color: %s; border-radius: 48px;"
+         "  min-width: 88px; min-height: 88px; font-size: 38px; font-weight: bold; }\n"
+         "#cocon-dm entry { min-height: 38px; border-radius: 10px; }\n"
+@@ -346,7 +356,7 @@
+         "#cocon-dm .pill:hover { background-color: alpha(%s, 0.14); }\n"
+         "#cocon-dm .pill.poweroff:hover { background-color: alpha(#e5534b, 0.30);"
+         "  border-color: alpha(#e5534b, 0.50); }\n",
+-        bg, base, fg, sbg, sfg, fg, fg, fg);
++        bg, base, fg, sbg, sbg, sbg, sfg, fg, fg, fg);
+     if (g_bg) {
+         /* on a picture: the window paints none, light text, glass card */
+         char *more = g_strdup_printf("%s"
+@@ -354,12 +364,11 @@
+             "#cocon-dm .clock, #cocon-dm .date, #cocon-dm .bar label {"
+             "  color: #ffffff; text-shadow: 0 1px 3px alpha(black, 0.45); }\n"
+             "#cocon-dm .bar label.dim-label { opacity: 0.75; }\n"
+-            "#cocon-dm .card { background-color: alpha(%s, 0.88);"
+-            "  border-color: alpha(white, 0.10); }\n"
++            "#cocon-dm .card { background: none; border: none; }\n"
+             "#cocon-dm .pill { background-color: alpha(black, 0.30);"
+             "  border-color: alpha(white, 0.14); }\n"
+             "#cocon-dm .pill:hover { background-color: alpha(white, 0.16); }\n",
+-            css, base);
++            css);
+         g_free(css);
+         css = more;
+     }
+@@ -375,21 +384,45 @@
+     g_free(sfg);
+ }
+ 
++/* 12-hour clock as the panel shows it before anyone logs in:
++ * [clock] 24h= of /etc/xdg/cocon/panel.conf, else the locale */
++static gboolean clock_12h(void) {
++    static int h12 = -1;
++    if (h12 < 0) {
++        GKeyFile *kf = g_key_file_new();
++        gboolean h24 = g_key_file_load_from_file(kf, "/etc/xdg/cocon/panel.conf",
++                                                 G_KEY_FILE_NONE, NULL)
++                       && g_key_file_get_boolean(kf, "clock", "24h", NULL);
++        g_key_file_free(kf);
++        const char *f = nl_langinfo(T_FMT);
++        h12 = !h24 && f && (strstr(f, "%p") || strstr(f, "%r") || strstr(f, "%I")
++                            || strstr(f, "%l"));
++    }
++    return h12;
++}
++
+ static gboolean clock_tick(gpointer data) {
+     Greeter *g = data;
+-    GDateTime *now = g_date_time_new_now_local();
+-    char *t = g_date_time_format(now, "%H:%M");
++    char t[64];
++    time_t ts = time(NULL);
++    if (!strftime(t, sizeof t, clock_12h() ? "%-l:%M %p" : "%H:%M", localtime(&ts)))
++        t[0] = '\0';
+     /* strftime: day and month names from the glibc locale, glib's %B
+      * needs its own glib20.mo catalog that the ISO does not ship */
+     char d[128];
+     time_t s = time(NULL);
+     /* TRANSLATORS: login screen date, strftime format (order of weekday, day, month). xgettext:no-c-format */
+-    if (!strftime(d, sizeof(d), _("%A %-d %B"), localtime(&s)))
++    const char *df = _("%A %-d %B");
++    /* not translated, in a locale writing dates month first (en_US) */
++    const char *lf = nl_langinfo(D_FMT);
++    const char *lt = setlocale(LC_TIME, NULL);
++    if (!strcmp(df, "%A %-d %B") && lf && !strncmp(lf, "%m", 2) && lt
++        && strcmp(lt, "C") && strcmp(lt, "POSIX") && strncmp(lt, "C.", 2))
++        df = "%A, %B %-d";
++    if (!strftime(d, sizeof(d), df, localtime(&s)))
+         d[0] = '\0';
+     gtk_label_set_text(GTK_LABEL(g->clock), t);
+     gtk_label_set_text(GTK_LABEL(g->date), d);
+-    g_free(t);
+-    g_date_time_unref(now);
+     return G_SOURCE_CONTINUE;
+ }
+ 
+@@ -525,8 +558,49 @@
+     g_free(u);
+ }
+ 
+-static void greeter_message(Greeter *g, const char *text) {
++/* a wrong password: the card shakes, as the lock screen's field (0.2 s) */
++static gboolean shake_step(gpointer data) {
++    static const int dx[] = { -14, 12, -9, 6, -3, 0 };
++    static guint i;
++    GtkWidget *card = data;
++    int x = dx[i++];
++    gtk_widget_set_margin_start(card, x > 0 ? x : 0);
++    gtk_widget_set_margin_end(card, x < 0 ? -x : 0);
++    if (i < G_N_ELEMENTS(dx))
++        return G_SOURCE_CONTINUE;
++    i = 0;
++    return G_SOURCE_REMOVE;
++}
++
++/* text NULL clears; with a field: an error, red, that field ringed in red */
++static void greeter_message_full(Greeter *g, const char *text, GtkWidget *field) {
++    GtkStyleContext *mc = gtk_widget_get_style_context(g->msg);
++    GtkWidget *ue = gtk_bin_get_child(GTK_BIN(g->user));
+     gtk_label_set_text(GTK_LABEL(g->msg), text ? text : "");
++    gtk_style_context_remove_class(gtk_widget_get_style_context(g->pass), "wrong");
++    gtk_style_context_remove_class(gtk_widget_get_style_context(ue), "wrong");
++    if (field) {
++        gtk_style_context_add_class(mc, "error");
++        gtk_style_context_add_class(gtk_widget_get_style_context(field), "wrong");
++    } else {
++        gtk_style_context_remove_class(mc, "error");
++    }
++}
++
++static void greeter_message(Greeter *g, const char *text) {
++    greeter_message_full(g, text, NULL);
++}
++
++static void greeter_error(Greeter *g, const char *text, GtkWidget *field) {
++    greeter_message_full(g, text, field);
++    GtkWidget *card = gtk_widget_get_parent(g->pass);
++    g_timeout_add(35, shake_step, card);
++}
++
++/* typing again after an error: the field is no longer red */
++static void field_changed(GtkEditable *e, Greeter *g) {
++    (void)g;
++    gtk_style_context_remove_class(gtk_widget_get_style_context(GTK_WIDGET(e)), "wrong");
+ }
+ 
+ static void power(GtkButton *b, Greeter *g) {
+@@ -545,13 +619,13 @@
+     const char *pass = gtk_entry_get_text(GTK_ENTRY(g->pass));
+     const char *sid = g->sid;
+     if (!*user || strchr(user, '\n')) {
+-        greeter_message(g, _("Enter a user name"));
++        greeter_error(g, _("Enter a user name"), gtk_bin_get_child(GTK_BIN(g->user)));
+         gtk_widget_grab_focus(g->user);
+         g_free(user);
+         return;
+     }
+     if (strchr(pass, '\n')) {
+-        greeter_message(g, _("Wrong password"));
++        greeter_error(g, _("Wrong password"), g->pass);
+         g_free(user);
+         return;
+     }
+@@ -571,8 +645,8 @@
+     if (!fgets(reply, sizeof reply, g->io) || !strcmp(reply, "ok\n")) {
+         gtk_main_quit();    /* daemon gone or logged in */
+     } else {
+-        greeter_message(g, _("Wrong password"));
+         gtk_entry_set_text(GTK_ENTRY(g->pass), "");
++        greeter_error(g, _("Wrong password"), g->pass);
+         gtk_widget_set_sensitive(g->pass, TRUE);
+         gtk_widget_grab_focus(g->pass);
+     }
+@@ -760,7 +834,7 @@
+ 
+     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+     gtk_style_context_add_class(gtk_widget_get_style_context(card), "card");
+-    gtk_widget_set_size_request(card, 340, -1);
++    gtk_widget_set_size_request(card, 300, -1);    /* the lock's field */
+     gtk_widget_set_halign(card, GTK_ALIGN_CENTER);
+     gtk_box_pack_start(GTK_BOX(center), card, FALSE, FALSE, 0);
+ 
+@@ -785,12 +859,15 @@
+     gtk_entry_set_alignment(GTK_ENTRY(ue), 0.5);
+     g_signal_connect(g.user, "changed", G_CALLBACK(user_changed), &g);
+     g_signal_connect(ue, "activate", G_CALLBACK(user_activate), &g);
++    g_signal_connect(ue, "changed", G_CALLBACK(field_changed), &g);
+     gtk_box_pack_start(GTK_BOX(card), g.user, FALSE, FALSE, 0);
+ 
+     g.pass = gtk_entry_new();
+     gtk_entry_set_visibility(GTK_ENTRY(g.pass), FALSE);
+     gtk_entry_set_input_purpose(GTK_ENTRY(g.pass), GTK_INPUT_PURPOSE_PASSWORD);
+     gtk_entry_set_placeholder_text(GTK_ENTRY(g.pass), _("Password"));
++    gtk_entry_set_alignment(GTK_ENTRY(g.pass), 0.5);
++    g_signal_connect(g.pass, "changed", G_CALLBACK(field_changed), &g);
+     gtk_entry_set_icon_from_icon_name(GTK_ENTRY(g.pass), GTK_ENTRY_ICON_SECONDARY,
+                                       "go-next-symbolic");
+     gtk_entry_set_icon_tooltip_text(GTK_ENTRY(g.pass), GTK_ENTRY_ICON_SECONDARY,
+@@ -800,7 +877,7 @@
+     gtk_box_pack_start(GTK_BOX(card), g.pass, FALSE, FALSE, 0);
+ 
+     g.msg = gtk_label_new(NULL);
+-    gtk_style_context_add_class(gtk_widget_get_style_context(g.msg), "error");
++    gtk_style_context_add_class(gtk_widget_get_style_context(g.msg), "msg");
+     gtk_box_pack_start(GTK_BOX(card), g.msg, FALSE, FALSE, 0);
+ 
+     /* live system: the daemon found a user whose password is its name */
