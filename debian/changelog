@@ -1,3 +1,11 @@
+cocon (0~hg20261215.r259-6) unstable; urgency=medium
+
+  * New patch 0040: cocon-panel shows no status tooltip while quick
+    settings is open; it covered quick settings and repeated what it
+    shows.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Sun, 20 Dec 2026 15:00:00 +0530
+
 cocon (0~hg20261215.r259-5) unstable; urgency=medium
 
   * New patch 0039: the lock screen and the login screen share one look.

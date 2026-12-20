@@ -1,0 +1,58 @@
+Description: cocon-panel: no status tooltip while quick settings is open
+ Hovering the status icons with quick settings (cocon-ctrl) open showed
+ the combined tooltip on top of quick settings, repeating what it shows
+ and hiding its controls. The panel now shows no tooltip while a
+ cocon-ctrl window is in _NET_CLIENT_LIST (mapped, so open). A panel
+ menu or popover would suppress it with its grab; cocon-ctrl is a
+ separate window without one.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no (upstream issue; to send after PR #3)
+Last-Update: 2026-12-20
+---
+--- a/panel/CHANGELOG.md
++++ b/panel/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## Unreleased (2026-11-20)
+ 
++- No status tooltip while quick settings is open: it covered quick
++  settings and repeated what it shows.
+ - Window buttons all the same width, the widest title's (16 characters
+   at most), equal shares when short of room.
+ - LXTaz is now **Cocon**: lxtaz-panel becomes cocon-panel (binary, ids, icons,
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -2592,9 +2592,33 @@
+     gtk_widget_show_all(g_tip);
+ }
+ 
++/* Quick settings (cocon-ctrl) is open: its window is mapped, so it is
++ * in _NET_CLIENT_LIST (hidden, it is unmapped and leaves the list). */
++static gboolean ctrl_open(void) {
++    unsigned long n = 0;
++    Window *list = (Window *)xprop(g_root, A_CLIENT_LIST, XA_WINDOW, &n);
++    if (!list) return FALSE;
++    gboolean open = FALSE;
++    GdkDisplay *gd = gdk_display_get_default();
++    for (unsigned long i = 0; i < n && !open; i++) {
++        XClassHint ch = { NULL, NULL };
++        gdk_x11_display_error_trap_push(gd);
++        Status ok = XGetClassHint(g_xdpy, list[i], &ch);
++        gdk_x11_display_error_trap_pop_ignored(gd);
++        if (!ok) continue;
++        open = ch.res_name && strcmp(ch.res_name, "cocon-ctrl") == 0;
++        if (ch.res_class) XFree(ch.res_class);
++        if (ch.res_name) XFree(ch.res_name);
++    }
++    XFree(list);
++    return open;
++}
++
+ static gboolean on_status_tooltip(GtkWidget *w, gint x, gint y, gboolean kbd,
+                                   GtkTooltip *tip, gpointer u) {
+     (void)w; (void)x; (void)y; (void)kbd; (void)u;
++    /* No tooltip over quick settings: it shows the same, larger */
++    if (ctrl_open()) return FALSE;
+     StatusInfo *s = &g_st;
+     if (!g_tip) tip_build();
+ 
