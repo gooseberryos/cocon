@@ -1,0 +1,37 @@
+Description: cocon-session: the desktop's name for D-Bus and systemd activation
+ Programs started over D-Bus or as systemd user services get the
+ environment of the activation, not the session's. Debian's Xsession
+ imports the environment before cocon-session sets XDG_CURRENT_DESKTOP,
+ so they saw no desktop: Blueman's applet, started by its manager as
+ blueman-applet.service, ignored its [org.blueman.general:Cocon] defaults
+ and showed its tray icon next to the panel's own. cocon-session now runs
+ dbus-update-activation-environment --systemd for XDG_CURRENT_DESKTOP,
+ XDG_SESSION_DESKTOP, DESKTOP_SESSION and XDG_MENU_PREFIX, as other
+ sessions do (5 s at most).
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-22
+---
+diff --git a/session/src/cocon-session.c b/session/src/cocon-session.c
+index 4f3aa2b..8d9e455 100644
+--- a/session/src/cocon-session.c
++++ b/session/src/cocon-session.c
+@@ -798,6 +798,18 @@ int main(int argc, char **argv) {
+ 	setenv("XDG_CONFIG_HOME", config_home(), 1);
+ 	setenv("XDG_MENU_PREFIX", "lxde-", 1);
+ 
++	/* Programs started over D-Bus or as systemd user services (Blueman's
++	 * applet when its manager opens, portals...) get the environment of
++	 * the activation, not ours: tell it which desktop this is, as other
++	 * sessions do, so per-desktop settings and OnlyShowIn apply to them */
++	if (in_path("dbus-update-activation-environment")) {
++		pid_t p = spawn("dbus-update-activation-environment --systemd "
++			"XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP DESKTOP_SESSION "
++			"XDG_MENU_PREFIX >/dev/null 2>&1");
++		for (int i = 0; p > 0 && i < 100 && waitpid(p, NULL, WNOHANG) == 0; i++)
++			usleep(50000);
++	}
++
+ 	char path[PATH_MAX];
+ 	conf_read(SYS_CONF);
+ 	conf_read(FLAVOR_CONF);

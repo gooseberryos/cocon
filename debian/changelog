@@ -1,3 +1,15 @@
+cocon (0~hg20261215.r259-8) unstable; urgency=medium
+
+  * New patch 0042: cocon-ctrl --daemon is the Bluetooth pairing agent of
+    the session (pairing confirmations, PIN and passkey, service
+    authorization) on a small card; Blueman's applet no longer needs to
+    stay in memory for that. Devices paired through it are trusted.
+  * New patch 0043: cocon-session gives XDG_CURRENT_DESKTOP (and the
+    session names) to D-Bus and systemd activation; programs started that
+    way, such as Blueman's applet, now know they run in Cocon.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 22 Dec 2026 14:30:00 +0530
+
 cocon (0~hg20261215.r259-7) unstable; urgency=medium
 
   * New patch 0041: at boot the login screen fades in over the boot

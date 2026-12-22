@@ -1,0 +1,541 @@
+Description: cocon-ctrl: a Bluetooth pairing agent in the daemon
+ BlueZ asks an agent (org.bluez.Agent1) to confirm a pairing, to show or
+ ask for a PIN or passkey and to let an untrusted device use a service.
+ On Debian that agent was Blueman's applet, a Python and GTK process that
+ stayed in memory all session (34 MiB, and 10 MiB for the obexd it
+ started) with its tray icon already off. cocon-ctrl --daemon registers
+ its own agent (KeyboardDisplay, the default agent) when org.bluez is on
+ the system bus and answers on a small dark card in the cocon-polkit
+ style: pair with this device (with the code both show), type its PIN or
+ passkey, type this code on it, let it use sound or input ("Always allow
+ this device" trusts it). Enter says yes, Escape no. A device paired
+ through the card is trusted once it is paired, as gnome-bluetooth does,
+ so its services ask nothing more. Blueman's manager still starts its own
+ applet while it is open; BlueZ gives the requests back to this agent
+ when that one goes away. Without BlueZ this is a name watch only.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-22
+---
+diff --git a/ctrl/src/cocon-ctrl.c b/ctrl/src/cocon-ctrl.c
+index ef113b1..4c01aec 100644
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -3381,6 +3381,509 @@ static void debug_dump(void) {
+         theme_is_dark(), theme_available());
+ }
+ 
++/* ---------- Bluetooth pairing agent (daemon) ----------
++ *
++ * BlueZ asks an agent (org.bluez.Agent1) to confirm a pairing, to show
++ * or ask for a PIN or passkey, and to allow an untrusted device a
++ * service. Blueman's applet was the agent of the session: a Python and
++ * GTK process that stayed in memory all session (34 MiB, and 10 MiB more
++ * for the obexd it started) only for that. The daemon answers instead,
++ * on a small card; Blueman's manager (Devices) still starts its own
++ * applet while it is open, and BlueZ hands the requests back to this
++ * agent when that one goes away.
++ *
++ * One request at a time, as BlueZ sends them. A device paired through
++ * this agent is trusted, so its services need no further question
++ * (gnome-bluetooth does the same). */
++
++#define BT_AGENT_PATH "/org/slitaz/cocon/ctrl/bluetooth_agent"
++#define BT_PAIR_WAIT_S 60   /* card or trust watch gives up after this */
++
++static const char bt_agent_xml[] =
++    "<node><interface name='org.bluez.Agent1'>"
++    "<method name='Release'/>"
++    "<method name='RequestPinCode'><arg type='o' direction='in'/>"
++    "<arg type='s' direction='out'/></method>"
++    "<method name='DisplayPinCode'><arg type='o' direction='in'/>"
++    "<arg type='s' direction='in'/></method>"
++    "<method name='RequestPasskey'><arg type='o' direction='in'/>"
++    "<arg type='u' direction='out'/></method>"
++    "<method name='DisplayPasskey'><arg type='o' direction='in'/>"
++    "<arg type='u' direction='in'/><arg type='q' direction='in'/></method>"
++    "<method name='RequestConfirmation'><arg type='o' direction='in'/>"
++    "<arg type='u' direction='in'/></method>"
++    "<method name='RequestAuthorization'><arg type='o' direction='in'/></method>"
++    "<method name='AuthorizeService'><arg type='o' direction='in'/>"
++    "<arg type='s' direction='in'/></method>"
++    "<method name='Cancel'/>"
++    "</interface></node>";
++
++typedef enum {
++    BT_PIN,         /* RequestPinCode: type the PIN the device wants */
++    BT_PASSKEY,     /* RequestPasskey: type the 6 digits it shows */
++    BT_CONFIRM,     /* RequestConfirmation: same 6 digits on both? */
++    BT_AUTHORIZE,   /* RequestAuthorization: pair with it? */
++    BT_SERVICE,     /* AuthorizeService: let it use a service? */
++    BT_SHOW,        /* DisplayPinCode / DisplayPasskey: type this there */
++} BtKind;
++
++typedef struct {
++    BtKind kind;
++    GDBusMethodInvocation *inv; /* waiting for an answer, NULL: answered */
++    char *dev;                  /* device object path */
++    gboolean trust;             /* set Trusted once it is paired */
++    guint sub;                  /* device PropertiesChanged */
++    guint timeout;
++    GtkWidget *win, *entry, *ok, *always;
++} BtAsk;
++
++static GDBusConnection *g_bt_bus;
++static guint g_bt_obj;
++static BtAsk *g_bt_ask;
++
++static void bt_ask_free(BtAsk *a) {
++    if (!a)
++        return;
++    if (a->inv)
++        g_dbus_method_invocation_return_dbus_error(a->inv,
++            "org.bluez.Error.Canceled", "Canceled");
++    if (a->sub)
++        g_dbus_connection_signal_unsubscribe(g_bt_bus, a->sub);
++    if (a->timeout)
++        g_source_remove(a->timeout);
++    if (a->win)
++        gtk_widget_destroy(a->win);
++    g_free(a->dev);
++    if (g_bt_ask == a)
++        g_bt_ask = NULL;
++    g_free(a);
++}
++
++static void bt_set_trusted(const char *dev) {
++    g_dbus_connection_call(g_bt_bus, "org.bluez", dev,
++        "org.freedesktop.DBus.Properties", "Set",
++        g_variant_new("(ssv)", "org.bluez.Device1", "Trusted",
++                      g_variant_new_boolean(TRUE)),
++        NULL, G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL, NULL);
++}
++
++/* "Name" of a device, its address when it has none */
++static char *bt_dev_name(const char *dev) {
++    char *name = NULL;
++    GVariant *r = g_dbus_connection_call_sync(g_bt_bus, "org.bluez", dev,
++        "org.freedesktop.DBus.Properties", "Get",
++        g_variant_new("(ss)", "org.bluez.Device1", "Alias"),
++        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, NULL, NULL);
++    if (r) {
++        GVariant *v;
++        g_variant_get(r, "(v)", &v);
++        if (g_variant_is_of_type(v, G_VARIANT_TYPE_STRING))
++            name = g_variant_dup_string(v, NULL);
++        g_variant_unref(v);
++        g_variant_unref(r);
++    }
++    if (!name || !*name) {
++        g_free(name);
++        name = g_strdup(_("A Bluetooth device"));
++    }
++    return name;
++}
++
++static const char *bt_service_name(const char *uuid) {
++    static const struct { const char *id, *name; } svc[] = {
++        { "0000110a", N_("sound (audio source)") },
++        { "0000110b", N_("sound (headphones, speakers)") },
++        { "0000110c", N_("media controls") },
++        { "0000110d", N_("sound") },
++        { "0000110e", N_("media controls") },
++        { "00001108", N_("calls (headset)") },
++        { "00001112", N_("calls (headset)") },
++        { "0000111e", N_("calls (hands-free)") },
++        { "0000111f", N_("calls (hands-free)") },
++        { "00001124", N_("keyboard, mouse or game controller") },
++        { "00001105", N_("sending files") },
++        { "00001106", N_("file transfer") },
++        { "0000112f", N_("phone book") },
++        { "00001132", N_("messages") },
++        { "00001115", N_("network") },
++        { "00001116", N_("network") },
++        { "00001117", N_("network") },
++        { "00001101", N_("serial port") },
++        { "00001103", N_("dial-up network") },
++    };
++    for (gsize i = 0; uuid && i < G_N_ELEMENTS(svc); i++)
++        if (!g_ascii_strncasecmp(uuid, svc[i].id, 8))
++            return _(svc[i].name);
++    return _("a Bluetooth service");
++}
++
++/* The device paired (trust it) or went away: the request is over */
++static void on_bt_dev_changed(GDBusConnection *c, const char *sender,
++                              const char *path, const char *iface,
++                              const char *signal, GVariant *params, gpointer u) {
++    (void)c; (void)sender; (void)path; (void)iface; (void)signal;
++    BtAsk *a = u;
++    GVariant *props;
++    g_variant_get(params, "(s@a{sv}as)", NULL, &props, NULL);
++    gboolean paired = FALSE, gone = FALSE, b;
++    if (g_variant_lookup(props, "Paired", "b", &b) && b)
++        paired = TRUE;
++    if (g_variant_lookup(props, "Connected", "b", &b) && !b)
++        gone = TRUE;
++    g_variant_unref(props);
++    if (paired && a->trust)
++        bt_set_trusted(a->dev);
++    /* a card waiting for an answer stays: BlueZ sends Cancel for it */
++    if ((paired || gone) && !a->inv)
++        bt_ask_free(a);
++}
++
++static gboolean on_bt_timeout(gpointer u) {
++    BtAsk *a = u;
++    a->timeout = 0;
++    bt_ask_free(a);
++    return G_SOURCE_REMOVE;
++}
++
++/* The user answered: yes (accept) or no */
++static void bt_answer(BtAsk *a, gboolean accept) {
++    GDBusMethodInvocation *inv = a->inv;
++    a->inv = NULL;
++    if (inv && !accept)
++        g_dbus_method_invocation_return_dbus_error(inv,
++            "org.bluez.Error.Rejected", "Rejected");
++    else if (inv && a->kind == BT_PIN)
++        g_dbus_method_invocation_return_value(inv, g_variant_new("(s)",
++            gtk_entry_get_text(GTK_ENTRY(a->entry))));
++    else if (inv && a->kind == BT_PASSKEY)
++        g_dbus_method_invocation_return_value(inv, g_variant_new("(u)",
++            (guint32)g_ascii_strtoull(gtk_entry_get_text(GTK_ENTRY(a->entry)), NULL, 10)));
++    else if (inv)
++        g_dbus_method_invocation_return_value(inv, NULL);
++    if (accept && a->kind == BT_SERVICE && a->always &&
++        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->always)))
++        bt_set_trusted(a->dev);
++    /* pairing goes on: trust the device when it is done, then forget it */
++    if (accept && a->kind != BT_SERVICE && a->kind != BT_SHOW) {
++        a->trust = TRUE;
++        gtk_widget_destroy(a->win);
++        a->win = NULL;
++        return;
++    }
++    bt_ask_free(a);
++}
++
++static void on_bt_ok(GtkWidget *w, gpointer u) {
++    (void)w;
++    BtAsk *a = u;
++    if (a->entry && !*gtk_entry_get_text(GTK_ENTRY(a->entry)))
++        return;
++    bt_answer(a, TRUE);
++}
++
++static void on_bt_no(GtkWidget *w, gpointer u) {
++    (void)w;
++    bt_answer(u, FALSE);
++}
++
++static gboolean on_bt_key(GtkWidget *w, GdkEventKey *e, gpointer u) {
++    (void)w;
++    if (e->keyval == GDK_KEY_Escape) {
++        bt_answer(u, FALSE);
++        return TRUE;
++    }
++    return FALSE;
++}
++
++/* digits only in a passkey */
++static void on_bt_insert(GtkEditable *e, const char *text, int len, int *pos, gpointer u) {
++    (void)pos; (void)u;
++    for (int i = 0; i < (len < 0 ? (int)strlen(text) : len); i++)
++        if (!g_ascii_isdigit(text[i])) {
++            g_signal_stop_emission_by_name(e, "insert-text");
++            return;
++        }
++}
++
++static GtkWidget *bt_button(const char *label) {
++    GtkWidget *b = gtk_button_new_with_mnemonic(label);
++    gtk_widget_set_size_request(b, 130, 42);
++    return b;
++}
++
++static void bt_css(void) {
++    static gboolean done;
++    if (done)
++        return;
++    done = TRUE;
++    GtkCssProvider *css = gtk_css_provider_new();
++    gtk_css_provider_load_from_data(css,
++        "#bt-agent, #bt-card { background-color: #2e2e32; }"
++        "#bt-card { padding: 24px 28px 22px; }"
++        "#bt-card label, #bt-card image, #bt-card check { color: #e6e8ed; }"
++        "#bt-card button { padding: 8px 16px; font-size: 13px; border: none;"
++        " border-radius: 999px; background-image: none; box-shadow: none;"
++        " text-shadow: none; background-color: alpha(#ffffff, 0.10); color: #ffffff; }"
++        "#bt-card button:hover { background-color: alpha(#ffffff, 0.16); }"
++        "#bt-card button.suggested-action { background-color: @theme_selected_bg_color; }"
++        "#bt-card checkbutton { padding: 0; background-color: transparent; }"
++        "#bt-card entry { padding: 8px; font-size: 14px; border-radius: 10px;"
++        " background-image: none; background-color: alpha(#ffffff, 0.10); color: #ffffff;"
++        " border-color: alpha(#ffffff, 0.18); box-shadow: none; }"
++        "#bt-card entry:focus { border-color: @theme_selected_bg_color; }"
++        "#bt-code { font-size: 26px; font-weight: bold; letter-spacing: 6px; }", -1, NULL);
++    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
++        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
++    g_object_unref(css);
++}
++
++/* The card: what is asked, the code if any, an entry or the buttons */
++static void bt_card(BtAsk *a, const char *text, const char *code,
++                    const char *yes, const char *no) {
++    bt_css();
++    a->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
++    gtk_widget_set_name(a->win, "bt-agent");
++    gtk_window_set_title(GTK_WINDOW(a->win), _("Bluetooth"));
++    gtk_window_set_icon_name(GTK_WINDOW(a->win), "bluetooth-active-symbolic");
++    gtk_window_set_decorated(GTK_WINDOW(a->win), FALSE);
++    gtk_window_set_keep_above(GTK_WINDOW(a->win), TRUE);
++    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(a->win), TRUE);
++    gtk_window_set_position(GTK_WINDOW(a->win), GTK_WIN_POS_CENTER);
++    gtk_window_set_type_hint(GTK_WINDOW(a->win), GDK_WINDOW_TYPE_HINT_DIALOG);
++    gtk_window_stick(GTK_WINDOW(a->win));
++    /* an opaque window: picom rounds its corners and gives it the shadow
++     * of every dialog (a translucent margin got picom's blur) */
++    g_signal_connect(a->win, "key-press-event", G_CALLBACK(on_bt_key), a);
++    g_signal_connect(a->win, "delete-event", G_CALLBACK(gtk_true), NULL);
++
++    GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
++    gtk_widget_set_name(box, "bt-card");
++    gtk_widget_set_size_request(box, 380, -1);
++    gtk_container_add(GTK_CONTAINER(a->win), box);
++
++    GtkWidget *img = gtk_image_new_from_icon_name("bluetooth-active-symbolic", GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), 40);
++    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
++
++    GtkWidget *l = gtk_label_new(NULL);
++    gtk_label_set_markup(GTK_LABEL(l), text);
++    gtk_label_set_justify(GTK_LABEL(l), GTK_JUSTIFY_CENTER);
++    gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(l), 40);
++    gtk_box_pack_start(GTK_BOX(box), l, FALSE, FALSE, 0);
++
++    if (code) {
++        GtkWidget *c = gtk_label_new(code);
++        gtk_widget_set_name(c, "bt-code");
++        gtk_label_set_selectable(GTK_LABEL(c), FALSE);
++        gtk_box_pack_start(GTK_BOX(box), c, FALSE, FALSE, 0);
++    }
++    if (a->kind == BT_PIN || a->kind == BT_PASSKEY) {
++        a->entry = gtk_entry_new();
++        gtk_entry_set_alignment(GTK_ENTRY(a->entry), 0.5);
++        if (a->kind == BT_PASSKEY) {
++            gtk_entry_set_max_length(GTK_ENTRY(a->entry), 6);
++            gtk_entry_set_input_purpose(GTK_ENTRY(a->entry), GTK_INPUT_PURPOSE_DIGITS);
++            g_signal_connect(a->entry, "insert-text", G_CALLBACK(on_bt_insert), NULL);
++        } else
++            gtk_entry_set_max_length(GTK_ENTRY(a->entry), 16);
++        g_signal_connect(a->entry, "activate", G_CALLBACK(on_bt_ok), a);
++        gtk_box_pack_start(GTK_BOX(box), a->entry, FALSE, FALSE, 0);
++    }
++    if (a->kind == BT_SERVICE) {
++        a->always = gtk_check_button_new_with_mnemonic(_("_Always allow this device"));
++        gtk_widget_set_halign(a->always, GTK_ALIGN_CENTER);
++        gtk_box_pack_start(GTK_BOX(box), a->always, FALSE, FALSE, 0);
++    }
++
++    GtkWidget *bb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
++    gtk_widget_set_halign(bb, GTK_ALIGN_CENTER);
++    GtkWidget *nb = bt_button(no);
++    g_signal_connect(nb, "clicked", G_CALLBACK(on_bt_no), a);
++    gtk_box_pack_start(GTK_BOX(bb), nb, FALSE, FALSE, 0);
++    if (yes) {
++        a->ok = bt_button(yes);
++        gtk_style_context_add_class(gtk_widget_get_style_context(a->ok),
++            GTK_STYLE_CLASS_SUGGESTED_ACTION);
++        g_signal_connect(a->ok, "clicked", G_CALLBACK(on_bt_ok), a);
++        gtk_box_pack_start(GTK_BOX(bb), a->ok, FALSE, FALSE, 0);
++        /* Enter says yes wherever the focus is (the check box too) */
++        gtk_widget_set_can_default(a->ok, TRUE);
++        gtk_window_set_default(GTK_WINDOW(a->win), a->ok);
++    }
++    gtk_box_pack_start(GTK_BOX(box), bb, FALSE, FALSE, 4);
++    gtk_widget_show_all(a->win);
++    gtk_window_present(GTK_WINDOW(a->win));
++    if (a->entry)
++        gtk_widget_grab_focus(a->entry);
++    else if (a->ok)
++        gtk_widget_grab_focus(a->ok);
++}
++
++static void on_bt_call(GDBusConnection *c, const char *sender, const char *path,
++                       const char *iface, const char *method, GVariant *params,
++                       GDBusMethodInvocation *inv, gpointer u) {
++    (void)c; (void)sender; (void)path; (void)iface; (void)u;
++    if (!strcmp(method, "Release")) {
++        bt_ask_free(g_bt_ask);
++        g_dbus_method_invocation_return_value(inv, NULL);
++        return;
++    }
++    if (!strcmp(method, "Cancel")) {
++        if (g_bt_ask && g_bt_ask->win)  /* a waiting trust watch stays */
++            bt_ask_free(g_bt_ask);
++        g_dbus_method_invocation_return_value(inv, NULL);
++        return;
++    }
++    /* BlueZ asks one thing at a time; a card still waiting for the user
++     * keeps its place, whatever else is left (a code shown, a trust
++     * watch) gives way */
++    if (g_bt_ask && g_bt_ask->inv) {
++        g_dbus_method_invocation_return_dbus_error(inv,
++            "org.bluez.Error.Canceled", "Another request is open");
++        return;
++    }
++    BtAsk *a = g_new0(BtAsk, 1);
++    const char *dev = NULL, *uuid = NULL, *pin = NULL;
++    guint32 key = 0;
++    guint16 entered = 0;
++    if (!strcmp(method, "RequestPinCode")) {
++        a->kind = BT_PIN;
++        g_variant_get(params, "(&o)", &dev);
++    } else if (!strcmp(method, "RequestPasskey")) {
++        a->kind = BT_PASSKEY;
++        g_variant_get(params, "(&o)", &dev);
++    } else if (!strcmp(method, "RequestConfirmation")) {
++        a->kind = BT_CONFIRM;
++        g_variant_get(params, "(&ou)", &dev, &key);
++    } else if (!strcmp(method, "RequestAuthorization")) {
++        a->kind = BT_AUTHORIZE;
++        g_variant_get(params, "(&o)", &dev);
++    } else if (!strcmp(method, "AuthorizeService")) {
++        a->kind = BT_SERVICE;
++        g_variant_get(params, "(&o&s)", &dev, &uuid);
++    } else if (!strcmp(method, "DisplayPinCode")) {
++        a->kind = BT_SHOW;
++        g_variant_get(params, "(&o&s)", &dev, &pin);
++    } else if (!strcmp(method, "DisplayPasskey")) {
++        a->kind = BT_SHOW;
++        g_variant_get(params, "(&ouq)", &dev, &key, &entered);
++    } else {
++        g_free(a);
++        g_dbus_method_invocation_return_dbus_error(inv,
++            "org.bluez.Error.Rejected", "Unknown request");
++        return;
++    }
++    /* DisplayPasskey again as keys are typed on the device: the card
++     * already shows the code */
++    if (a->kind == BT_SHOW && g_bt_ask && g_bt_ask->kind == BT_SHOW &&
++        !g_strcmp0(g_bt_ask->dev, dev)) {
++        g_free(a);
++        g_dbus_method_invocation_return_value(inv, NULL);
++        return;
++    }
++    /* a trust watch of the same device stays with it */
++    if (g_bt_ask && g_strcmp0(g_bt_ask->dev, dev))
++        bt_ask_free(g_bt_ask);
++    if (g_bt_ask) {
++        a->trust = g_bt_ask->trust;
++        bt_ask_free(g_bt_ask);
++    }
++    g_bt_ask = a;
++    a->dev = g_strdup(dev);
++    a->inv = a->kind == BT_SHOW ? NULL : inv;
++    a->sub = g_dbus_connection_signal_subscribe(g_bt_bus, "org.bluez",
++        "org.freedesktop.DBus.Properties", "PropertiesChanged", a->dev,
++        "org.bluez.Device1", G_DBUS_SIGNAL_FLAGS_NONE, on_bt_dev_changed, a, NULL);
++    a->timeout = g_timeout_add_seconds(BT_PAIR_WAIT_S, on_bt_timeout, a);
++
++    char *name = bt_dev_name(dev);
++    char *text = NULL, *code = NULL;
++    switch (a->kind) {
++    case BT_PIN:
++        text = g_markup_printf_escaped(_("<b>%s</b> wants to pair.\n"
++            "Type its PIN code (often 0000 or 1234, see its manual)."), name);
++        bt_card(a, text, NULL, _("_Pair"), _("_Cancel"));
++        break;
++    case BT_PASSKEY:
++        text = g_markup_printf_escaped(_("<b>%s</b> wants to pair.\n"
++            "Type the code it shows."), name);
++        bt_card(a, text, NULL, _("_Pair"), _("_Cancel"));
++        break;
++    case BT_CONFIRM:
++        text = g_markup_printf_escaped(_("Pair with <b>%s</b>?\n"
++            "Check that it shows this code too."), name);
++        code = g_strdup_printf("%06u", key);
++        bt_card(a, text, code, _("_Pair"), _("_Cancel"));
++        break;
++    case BT_AUTHORIZE:
++        text = g_markup_printf_escaped(_("Pair with <b>%s</b>?"), name);
++        bt_card(a, text, NULL, _("_Pair"), _("_Cancel"));
++        break;
++    case BT_SERVICE:
++        text = g_markup_printf_escaped(_("<b>%s</b> wants to use %s."),
++            name, bt_service_name(uuid));
++        bt_card(a, text, NULL, _("_Allow"), _("_Deny"));
++        break;
++    case BT_SHOW:
++        text = g_markup_printf_escaped(_("To pair with <b>%s</b>, type this code "
++            "on it, then Enter."), name);
++        code = pin ? g_strdup(pin) : g_strdup_printf("%06u", key);
++        bt_card(a, text, code, NULL, _("_Close"));
++        break;
++    }
++    g_free(text);
++    g_free(code);
++    g_free(name);
++    if (a->kind == BT_SHOW)
++        g_dbus_method_invocation_return_value(inv, NULL);
++}
++
++static void on_bt_registered(GObject *o, GAsyncResult *res, gpointer u) {
++    (void)u;
++    GError *err = NULL;
++    GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(o), res, &err);
++    if (!r) {
++        g_warning("cocon-ctrl: Bluetooth agent: %s", err->message);
++        g_error_free(err);
++        return;
++    }
++    g_variant_unref(r);
++    /* the default agent: requests not made by a pairing program (a
++     * device asking, bluetoothctl without its own agent) come here */
++    g_dbus_connection_call(g_bt_bus, "org.bluez", "/org/bluez",
++        "org.bluez.AgentManager1", "RequestDefaultAgent",
++        g_variant_new("(o)", BT_AGENT_PATH), NULL,
++        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, NULL, NULL);
++}
++
++static void on_bluez_up(GDBusConnection *c, const char *name, const char *owner, gpointer u) {
++    (void)name; (void)owner; (void)u;
++    if (!g_bt_obj) {
++        static const GDBusInterfaceVTable vt = { on_bt_call, NULL, NULL, { 0 } };
++        GDBusNodeInfo *node = g_dbus_node_info_new_for_xml(bt_agent_xml, NULL);
++        g_bt_bus = g_object_ref(c);
++        g_bt_obj = g_dbus_connection_register_object(c, BT_AGENT_PATH,
++            node->interfaces[0], &vt, NULL, NULL, NULL);
++        g_dbus_node_info_unref(node);
++    }
++    g_dbus_connection_call(c, "org.bluez", "/org/bluez",
++        "org.bluez.AgentManager1", "RegisterAgent",
++        g_variant_new("(os)", BT_AGENT_PATH, "KeyboardDisplay"), NULL,
++        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, on_bt_registered, NULL);
++}
++
++static void on_bluez_down(GDBusConnection *c, const char *name, gpointer u) {
++    (void)c; (void)name; (void)u;
++    bt_ask_free(g_bt_ask);
++}
++
++/* Without BlueZ installed this is a name watch and nothing else */
++static void bt_agent_start(void) {
++    g_bus_watch_name(G_BUS_TYPE_SYSTEM, "org.bluez", G_BUS_NAME_WATCHER_FLAGS_NONE,
++        on_bluez_up, on_bluez_down, NULL, NULL);
++}
++
+ /* ---------- application ---------- */
+ 
+ static void on_activate(GApplication *app, gpointer u) {
+@@ -3414,6 +3917,7 @@ static void on_startup(GApplication *app, gpointer u) {
+         g_application_hold(G_APPLICATION(g_app)); /* stay alive while hidden */
+         on_bat_check(NULL);
+         g_timeout_add_seconds(BAT_CHECK_S, on_bat_check, NULL);
++        bt_agent_start();
+     }
+ }
+ 
