@@ -1,0 +1,126 @@
+Description: cocon-dm: the login screen fades in over the boot splash
+ At boot X keeps Plymouth's last frame on screen ("-background none",
+ patch 0016) until the greeter maps, which then replaced it at once: the
+ logo on black cut hard to the login screen. The greeter of the first X
+ server after the splash now takes that picture from the root window
+ before it maps, draws it over its first frames and fades it out over
+ 0.45 s (smoothstep, frame clock), so the splash cross-fades into the
+ login screen. Without glamor (virtual machines) X keeps no picture: the
+ root is black and the login screen fades in from black. The daemon
+ tells the greeter through COCON_DM_FROM_SPLASH; later greeters (after a
+ logout, or on the same server again) appear at once as before.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-22
+---
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
+@@ -216,8 +216,47 @@ typedef struct {
+     const char *sid;    /* chosen session id */
+     FILE *io;           /* socket to the daemon, NULL in --test */
+     char *avatar_user;  /* user whose face is shown, not looked up again */
++    GdkPixbuf *splash;  /* the boot splash X kept on screen, faded out */
++    gint64 fade_start;  /* frame time of the fade's first frame */
++    double splash_alpha;
+ } Greeter;
+ 
++/* ---------- boot splash cross-fade ----------
++ * At boot X starts with "-background none" over Plymouth's last frame
++ * (see start_x). The greeter takes that picture from the root window
++ * before it maps, draws it over its first frames and fades it out:
++ * logo on black turns into the login screen instead of a hard cut.
++ * Without glamor (virtual machines) X keeps no picture: the root is
++ * black, and the greeter fades in from black. */
++#define SPLASH_FADE_US 450000
++
++static gboolean splash_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
++    Greeter *g = data;
++    (void)w;
++    if (g->splash && g->splash_alpha > 0) {
++        gdk_cairo_set_source_pixbuf(cr, g->splash, 0, 0);
++        cairo_paint_with_alpha(cr, g->splash_alpha);
++    }
++    return FALSE;
++}
++
++static gboolean splash_tick(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
++    Greeter *g = data;
++    gint64 now = gdk_frame_clock_get_frame_time(clock);
++    if (!g->fade_start)
++        g->fade_start = now;
++    double t = (double)(now - g->fade_start) / SPLASH_FADE_US;
++    if (t >= 1) {
++        g->splash_alpha = 0;
++        g_clear_object(&g->splash);
++        gtk_widget_queue_draw(w);
++        return G_SOURCE_REMOVE;
++    }
++    g->splash_alpha = 1 - t * t * (3 - 2 * t);     /* smoothstep */
++    gtk_widget_queue_draw(w);
++    return G_SOURCE_CONTINUE;
++}
++
+ /* Themes name their colors theme_bg_color (Adwaita) or bg_color (older
+  * ones, SliTaz-Dark): look both up and write the CSS with real values. */
+ static char *theme_color(GtkStyleContext *ctx, const char *name, const char *def) {
+@@ -925,6 +964,15 @@ static int greeter_main(int fd) {
+ 
+     clock_tick(&g);
+     g_timeout_add_seconds(1, clock_tick, &g);
++    if (getenv("COCON_DM_FROM_SPLASH")) {
++        g.splash = gdk_pixbuf_get_from_window(gdk_get_default_root_window(),
++                                              geo.x, geo.y, geo.width, geo.height);
++        if (g.splash) {
++            g.splash_alpha = 1;
++            g_signal_connect_after(g.win, "draw", G_CALLBACK(splash_draw), &g);
++            gtk_widget_add_tick_callback(g.win, splash_tick, &g, NULL);
++        }
++    }
+     gtk_widget_show_all(g.win);
+     /* the X root shows the X-shaped cursor without a window manager */
+     gdk_window_set_cursor(gdk_get_default_root_window(),
+@@ -942,6 +990,7 @@ static int greeter_main(int fd) {
+ 
+ static pid_t x_pid, sess_pid;
+ static int x_vt;        /* the VT the X server runs on (see start_x) */
++static gboolean x_splash;   /* X started over the boot splash's picture */
+ 
+ /* VT of a new session: the X server's while it runs (Plymouth's VT at
+  * boot), else the configured one (Wayland sessions, after X stops) */
+@@ -1052,6 +1101,7 @@ static void plymouth_cmd(const char *a, const char *b) {
+ 
+ static gboolean start_x(void) {
+     gboolean splash = plymouth_running();
++    x_splash = FALSE;
+     unsigned char r[16];
+     int fd = open("/dev/urandom", O_RDONLY);
+     if (fd < 0 || read(fd, r, sizeof r) != sizeof r) {
+@@ -1135,8 +1185,10 @@ static gboolean start_x(void) {
+             plymouth_cmd("quit", NULL);
+         return FALSE;
+     }
+-    if (splash)
++    if (splash) {
+         plymouth_cmd("quit", "--retain-splash");
++        x_splash = TRUE;
++    }
+     return TRUE;
+ }
+ 
+@@ -1296,6 +1348,8 @@ static char *run_greeter(char **user, char **sid) {
+         close(sv[0]);
+         if (live)
+             setenv("COCON_DM_LIVE", live, 1);
++        if (x_splash)       /* the greeter fades the splash out */
++            setenv("COCON_DM_FROM_SPLASH", "1", 1);
+         char fd[16];
+         g_snprintf(fd, sizeof fd, "%d", sv[1]);
+         g_mkdir_with_parents(STATE_DIR, 0755);
+@@ -1306,6 +1360,7 @@ static char *run_greeter(char **user, char **sid) {
+         execl(self_exe, "cocon-dm", "--greeter", "--fd", fd, NULL);
+         _exit(127);
+     }
++    x_splash = FALSE;   /* only the first greeter on that server */
+     g_free(live);
+     close(sv[1]);
+     FILE *io = fdopen(sv[0], "r+");

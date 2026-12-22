@@ -1,3 +1,11 @@
+cocon (0~hg20261215.r259-7) unstable; urgency=medium
+
+  * New patch 0041: at boot the login screen fades in over the boot
+    splash (0.45 s cross-fade from the picture X kept on screen) instead
+    of replacing it at once.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 22 Dec 2026 11:30:00 +0530
+
 cocon (0~hg20261215.r259-6) unstable; urgency=medium
 
   * New patch 0040: cocon-panel shows no status tooltip while quick
