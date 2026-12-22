@@ -1,3 +1,12 @@
+cocon (0~hg20261215.r259-9) unstable; urgency=medium
+
+  * New patch 0044: cocon-panel notification hint x-cocon-open-entry. With
+    desktop-entry, the popup shows one button named after that app, and a
+    click on the popup or its history entry opens the app; the sender does
+    not stay running to wait. Gooseberry's update notification uses it.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Tue, 22 Dec 2026 20:30:00 +0530
+
 cocon (0~hg20261215.r259-8) unstable; urgency=medium
 
   * New patch 0042: cocon-ctrl --daemon is the Bluetooth pairing agent of

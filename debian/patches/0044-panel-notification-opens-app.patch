@@ -1,0 +1,174 @@
+Description: cocon-panel: a notification can open its app when clicked
+ New hint x-cocon-open-entry (boolean, with desktop-entry): the popup shows
+ one button named after the desktop-entry app, and a click on the popup,
+ the button or its history entry opens that app. Unlike an action, the
+ sender does not have to stay running to wait for the click, and it still
+ works once the popup has gone to the history. Gooseberry's update
+ notification uses it to open Software Update. Announced in
+ GetCapabilities; notifications without the hint are not changed.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-22
+---
+--- a/panel/CHANGELOG.md
++++ b/panel/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased (2026-11-20)
+ 
++- Notification hint `x-cocon-open-entry`: a click opens the
++  `desktop-entry` app, from the popup or the history, with no sender
++  process waiting.
+ - No status tooltip while quick settings is open: it covered quick
+   settings and repeated what it shows.
+ - Window buttons all the same width, the widest title's (16 characters
+--- a/panel/README.md
++++ b/panel/README.md
+@@ -123,7 +123,11 @@
+ (`org.freedesktop.Notifications`, `/org/freedesktop/Notifications`):
+ 
+ - `GetCapabilities`: `body`, `body-markup` (subset: b, i, u, a stripped),
+-  `actions`, `icon-static`, `persistence`.
++  `actions`, `icon-static`, `persistence`, `x-cocon-open-entry`.
++- Hint `x-cocon-open-entry` (boolean) with `desktop-entry`: the popup shows
++  one button with the app's name, and a click on the popup, the button or
++  the history entry opens that app. The sender need not stay running to
++  wait for an action. Without the hint nothing changes.
+ - `Notify`, `CloseNotification`, `GetServerInformation`; signals
+   `NotificationClosed`, `ActionInvoked`.
+ - Popups top-right under the panel on the primary monitor, 3 visible max
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -858,6 +858,7 @@
+     int        urgency;     /* 0 low, 1 normal, 2 critical */
+     int        timeout;     /* ms, 0 = stays */
+     gboolean   transient, resident, closed;
++    char      *open_entry;  /* x-cocon-open-entry: desktop id opened on click */
+     gint64     time;        /* g_get_real_time() */
+     GtkWidget *popup;
+     guint      timer;
+@@ -899,6 +900,7 @@
+     g_free(n->icon);
+     if (n->pix) g_object_unref(n->pix);
+     g_strfreev(n->actions);
++    g_free(n->open_entry);
+     g_free(n);
+ }
+ 
+@@ -963,6 +965,31 @@
+     clock_marks();
+ }
+ 
++/* x-cocon-open-entry: the notification opens its desktop-entry app when
++ * clicked, popup or history, with no process of the sender waiting for an
++ * action. Other notifications are not changed. */
++static gboolean notif_open(Notif *n) {
++    if (!n->open_entry) return FALSE;
++    GDesktopAppInfo *ai = g_desktop_app_info_new(n->open_entry);
++    if (!ai) return FALSE;
++    GdkAppLaunchContext *ctx =
++        gdk_display_get_app_launch_context(gdk_display_get_default());
++    GError *err = NULL;
++    if (!g_app_info_launch(G_APP_INFO(ai), NULL, G_APP_LAUNCH_CONTEXT(ctx), &err)) {
++        g_warning("notification: cannot open %s: %s", n->open_entry, err->message);
++        g_error_free(err);
++    }
++    g_object_unref(ctx);
++    g_object_unref(ai);
++    notif_close(n, 2, TRUE);
++    return TRUE;
++}
++
++static void on_popup_open(GtkButton *b, gpointer u) {
++    (void)b;
++    notif_open(u);
++}
++
+ static void notif_action(Notif *n, const char *key) {
+     notif_emit("ActionInvoked", g_variant_new("(us)", n->id, key));
+     if (n->resident) {
+@@ -1093,7 +1120,8 @@
+     Notif *n = u;
+     if (e->type != GDK_BUTTON_PRESS || e->button != 1) return FALSE;
+     if (notif_has_default(n)) notif_action(n, "default");
+-    else notif_close(n, 2, FALSE);     /* seen: off the screen, kept in history */
++    else if (!notif_open(n))
++        notif_close(n, 2, FALSE);      /* seen: off the screen, kept in history */
+     return TRUE;
+ }
+ 
+@@ -1150,6 +1178,17 @@
+         gtk_box_pack_start(GTK_BOX(acts), b, TRUE, TRUE, 0);
+         any = TRUE;
+     }
++    if (!any && n->open_entry) {               /* one button: the app's name */
++        GDesktopAppInfo *ai = g_desktop_app_info_new(n->open_entry);
++        if (ai) {
++            GtkWidget *b = gtk_button_new_with_label(g_app_info_get_name(G_APP_INFO(ai)));
++            gtk_widget_set_can_focus(b, FALSE);
++            g_signal_connect(b, "clicked", G_CALLBACK(on_popup_open), n);
++            gtk_box_pack_start(GTK_BOX(acts), b, TRUE, TRUE, 0);
++            any = TRUE;
++            g_object_unref(ai);
++        }
++    }
+     if (any) gtk_box_pack_start(GTK_BOX(outer), acts, FALSE, FALSE, 0);
+     else gtk_widget_destroy(acts);
+ 
+@@ -1220,6 +1259,7 @@
+         g_clear_pointer(&n->icon, g_free);
+         g_clear_object(&n->pix);
+         g_clear_pointer(&n->actions, g_strfreev);
++        g_clear_pointer(&n->open_entry, g_free);
+     } else {
+         n = g_new0(Notif, 1);
+         n->id = g_notif_next++;
+@@ -1236,6 +1276,7 @@
+     n->transient = n->resident = FALSE;
+ 
+     const char *path = NULL, *entry = NULL;
++    gboolean open = FALSE;
+     GVariant *img = NULL;
+     GVariantIter it;
+     const char *key;
+@@ -1248,6 +1289,8 @@
+             n->transient = g_variant_get_boolean(val);
+         else if (!strcmp(key, "resident") && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN))
+             n->resident = g_variant_get_boolean(val);
++        else if (!strcmp(key, "x-cocon-open-entry") && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN))
++            open = g_variant_get_boolean(val);
+         else if ((!strcmp(key, "image-data") || !strcmp(key, "image_data")
+                   || (!strcmp(key, "icon_data") && !img)) && !n->pix) {
+             if (img) g_variant_unref(img);
+@@ -1260,6 +1303,12 @@
+         g_variant_unref(val);
+     }
+     if (img) { n->pix = hint_pixbuf(img); g_variant_unref(img); }
++    if (open && entry && *entry) {             /* only an app that exists */
++        char *id = g_strconcat(entry, g_str_has_suffix(entry, ".desktop") ? "" : ".desktop", NULL);
++        GDesktopAppInfo *ai = g_desktop_app_info_new(id);
++        if (ai) { n->open_entry = id; id = NULL; g_object_unref(ai); }
++        g_free(id);
++    }
+     /* icon: image-path, else app_icon, else the .desktop icon */
+     const char *src = path && *path ? path : (icon && *icon ? icon : NULL);
+     if (src && g_str_has_prefix(src, "file://"))
+@@ -1308,7 +1357,7 @@
+         g_dbus_method_invocation_return_value(inv, g_variant_new("(u)", notif_notify(p)));
+     } else if (!strcmp(method, "GetCapabilities")) {
+         const char *caps[] = { "body", "body-markup", "actions", "icon-static",
+-                               "persistence", NULL };
++                               "persistence", "x-cocon-open-entry", NULL };
+         g_dbus_method_invocation_return_value(inv,
+             g_variant_new("(^as)", caps));
+     } else if (!strcmp(method, "GetServerInformation")) {
+@@ -1361,7 +1410,8 @@
+     if (notif_has_default(n)) {
+         notif_action(n, "default");
+         cal_hide();
+-    }
++    } else if (n->open_entry && notif_open(n))
++        cal_hide();
+     return TRUE;
+ }
+ 
