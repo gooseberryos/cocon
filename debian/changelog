@@ -1,3 +1,12 @@
+cocon (0~hg20261215.r259-10) unstable; urgency=medium
+
+  * New patch 0045: cocon-files selects the pasted items, like Nautilus.
+    After a paste, a drop or Make Link into the open folder, the items the
+    job made (renamed copies, replaced and merged ones included, skipped
+    ones not) replace the selection, and the first one is scrolled to.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Thu, 24 Dec 2026 13:30:00 +0530
+
 cocon (0~hg20261215.r259-9) unstable; urgency=medium
 
   * New patch 0044: cocon-panel notification hint x-cocon-open-entry. With

@@ -1,0 +1,255 @@
+Description: cocon-files: select the pasted items, like Nautilus
+ After a paste (or a drop, or Make Link) into the folder shown, the
+ top-level items the job made replace the selection; the first one takes
+ the cursor and is scrolled into view. Renamed copies ("keep both", a
+ copy into the same folder) are selected under their new name, replaced
+ and merged targets too, skipped ones not. The worker records the final
+ names; rows the folder monitor has not added yet when the job ends are
+ selected as they arrive, for 2 seconds or until the folder changes.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-24
+---
+--- a/files/CHANGELOG.md
++++ b/files/CHANGELOG.md
+@@ -1,6 +1,10 @@
+ # cocon-files changelog
+ 
+ ## [Unreleased]
++- Pasted items are selected, like in Nautilus: after a paste, a drop or
++  a link into the open folder, the items it made (renamed copies,
++  replaced or merged ones included, skipped ones not) replace the
++  selection, and the first one takes the cursor and is scrolled to.
+ - Show in folder from other apps: cocon-files answers the freedesktop
+   `org.freedesktop.FileManager1` D-Bus interface (ShowItems, ShowFolders,
+   ShowItemProperties), D-Bus activatable. Firefox's downloads list and
+--- a/files/src/cocon-files.c
++++ b/files/src/cocon-files.c
+@@ -123,6 +123,9 @@
+     GCancellable *load_cancel;
+     GList *back, *fwd;
+     char *search, *select_after, *error;
++    GHashTable *select_more;    /* names a paste just made, selected as they show up */
++    gboolean select_first;      /* none of them selected yet: the next one replaces */
++    guint select_timer;
+     gboolean list, loading;
+     gboolean mounted;           /* remote folder just mounted: no retry */
+     guint load_timer, status_idle;
+@@ -874,6 +877,59 @@
+     return TRUE;
+ }
+ 
++/* Pasted items (like Nautilus): the first one found replaces the
++ * selection, takes the cursor and is scrolled to, the others are added. */
++static gboolean select_more_try(Win *w, const char *name) {
++    GtkTreeIter *it = g_hash_table_lookup(w->rows, name), fit;
++    if (!it || !w->filter || !gtk_tree_model_filter_convert_child_iter_to_iter(
++            GTK_TREE_MODEL_FILTER(w->filter), &fit, it))
++        return FALSE;
++    GtkTreePath *p = gtk_tree_model_get_path(w->filter, &fit);
++    if (w->select_first) {
++        select_only(w, p);
++        scroll_to(w, p);
++        w->select_first = FALSE;
++    } else if (w->desktop) {
++        desk_sel_set(w, p, TRUE);   /* desk_sel_changed once, by the caller */
++    } else {
++        sel_path(w, p, TRUE);
++    }
++    gtk_tree_path_free(p);
++    return TRUE;
++}
++
++static void select_more_clear(Win *w) {
++    if (w->select_timer) {
++        g_source_remove(w->select_timer);
++        w->select_timer = 0;
++    }
++    g_clear_pointer(&w->select_more, g_hash_table_destroy);
++}
++
++static gboolean select_more_expire(gpointer data) {
++    Win *w = data;
++    w->select_timer = 0;
++    select_more_clear(w);
++    return G_SOURCE_REMOVE;
++}
++
++/* names: basenames in w->dir, in paste order. Rows not there yet are
++ * waited for (row_update) a short while. */
++static void select_made(Win *w, GList *names) {
++    select_more_clear(w);
++    w->select_first = TRUE;
++    for (GList *l = names; l; l = l->next)
++        if (!select_more_try(w, l->data)) {
++            if (!w->select_more)
++                w->select_more = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
++            g_hash_table_add(w->select_more, g_strdup(l->data));
++        }
++    if (w->desktop)
++        desk_sel_changed(w);
++    if (w->select_more)
++        w->select_timer = g_timeout_add_seconds(2, select_more_expire, w);
++}
++
+ /* ---------- status / empty state ---------- */
+ 
+ static gboolean status_update(gpointer data) {
+@@ -994,6 +1050,14 @@
+     if (w->select_after && strcmp(w->select_after, name) == 0
+         && select_name(w, name))
+         g_clear_pointer(&w->select_after, g_free);
++    if (w->select_more && g_hash_table_contains(w->select_more, name)
++        && select_more_try(w, name)) {
++        g_hash_table_remove(w->select_more, name);
++        if (w->desktop)
++            desk_sel_changed(w);
++        if (!g_hash_table_size(w->select_more))
++            select_more_clear(w);
++    }
+     status_later(w);
+ }
+ 
+@@ -1237,6 +1301,7 @@
+     }
+     w->load_cancel = g_cancellable_new();
+     monitor_stop(w);
++    select_more_clear(w);
+     if (w->store)
+         g_object_unref(w->store);
+     w->store = store_new();
+@@ -2085,11 +2150,20 @@
+     char *label, *error;
+     int nerrors;
+     GList *untrashable;
++    GList *made;            /* basenames of the top-level items made in dest (reversed) */
+     GtkWidget *row, *row_label, *row_bar;
+     guint timer;
+     gint64 started;
+ } Op;
+ 
++/* Worker: f is a top-level item now in op->dest (new, replaced or merged). */
++static void op_made(Op *op, GFile *f) {
++    char *n = g_file_get_basename(f);
++    g_mutex_lock(&op->lock);
++    op->made = g_list_prepend(op->made, n);
++    g_mutex_unlock(&op->lock);
++}
++
+ static void op_label(Op *op, GFile *f) {
+     char *n = g_file_get_basename(f);
+     g_mutex_lock(&op->lock);
+@@ -2279,8 +2353,10 @@
+ 
+ /* Copy src to dst (recursive). Returns TRUE when everything was copied
+  * (a skipped conflict counts as not copied, so a move keeps that source).
+- * merge: dst folder may already exist. move: delete each source once copied. */
+-static gboolean copy_rec(Op *op, GFile *src, GFile *dst, gboolean merge, gboolean move) {
++ * merge: dst folder may already exist. move: delete each source once copied.
++ * top: dst is a pasted item itself, reported to op_made once there. */
++static gboolean copy_rec(Op *op, GFile *src, GFile *dst, gboolean merge, gboolean move,
++                         gboolean top) {
+     GError *e = NULL;
+     if (g_cancellable_is_cancelled(op->cancel))
+         return FALSE;
+@@ -2323,6 +2399,8 @@
+             ok = FALSE;
+             goto out;
+         }
++        if (top)
++            op_made(op, d);
+         GFileEnumerator *en = g_file_enumerate_children(src, "standard::name",
+             G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, op->cancel, &e);
+         if (!en) {
+@@ -2336,7 +2414,7 @@
+                && (ci = g_file_enumerator_next_file(en, op->cancel, NULL))) {
+             GFile *c = g_file_get_child(src, g_file_info_get_name(ci));
+             GFile *cd = g_file_get_child(d, g_file_info_get_name(ci));
+-            if (!copy_rec(op, c, cd, FALSE, move))
++            if (!copy_rec(op, c, cd, FALSE, move, FALSE))
+                 ok = FALSE;
+             g_object_unref(c);
+             g_object_unref(cd);
+@@ -2356,8 +2434,11 @@
+         GFileCopyFlags fl = G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_ALL_METADATA;
+         for (;;) {
+             op->cur = 0;
+-            if (g_file_copy(src, d, fl, op->cancel, op_progress, op, &e))
++            if (g_file_copy(src, d, fl, op->cancel, op_progress, op, &e)) {
++                if (top)
++                    op_made(op, d);
+                 break;
++            }
+             if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_EXISTS)
+                 && !(fl & G_FILE_COPY_OVERWRITE)) {
+                 g_clear_error(&e);
+@@ -2403,8 +2484,10 @@
+     GFileCopyFlags fl = G_FILE_COPY_NOFOLLOW_SYMLINKS | G_FILE_COPY_NO_FALLBACK_FOR_MOVE;
+     op_label(op, s);
+     for (;;) {
+-        if (g_file_move(s, d, fl, op->cancel, NULL, NULL, &e))
++        if (g_file_move(s, d, fl, op->cancel, NULL, NULL, &e)) {
++            op_made(op, d);
+             break;
++        }
+         if (g_error_matches(e, G_IO_ERROR, G_IO_ERROR_EXISTS) && !(fl & G_FILE_COPY_OVERWRITE)) {
+             g_clear_error(&e);
+             gboolean dirs =
+@@ -2413,7 +2496,7 @@
+             int a = op_ask(op, d, dirs);
+             if (a == ANS_REPLACE && dirs) {
+                 scan_rec(op, s);
+-                copy_rec(op, s, d, TRUE, TRUE);
++                copy_rec(op, s, d, TRUE, TRUE, TRUE);
+                 break;
+             }
+             if (a == ANS_REPLACE) {
+@@ -2435,7 +2518,7 @@
+             /* other filesystem: copy, deleting each source once copied */
+             g_clear_error(&e);
+             scan_rec(op, s);
+-            copy_rec(op, s, d, FALSE, TRUE);
++            copy_rec(op, s, d, FALSE, TRUE, TRUE);
+             break;
+         }
+         op_error(op, s, e);
+@@ -2722,7 +2805,7 @@
+                 op_error(op, s, e);
+                 g_clear_error(&e);
+             } else {
+-                copy_rec(op, s, d, FALSE, FALSE);
++                copy_rec(op, s, d, FALSE, FALSE, TRUE);
+             }
+             break;
+         case OP_MOVE:
+@@ -2749,6 +2832,8 @@
+             if (!g_file_make_symbolic_link(d, target, op->cancel, &e)) {
+                 op_error(op, s, e);
+                 g_clear_error(&e);
++            } else {
++                op_made(op, d);
+             }
+             g_free(target);
+             break;
+@@ -2820,6 +2905,13 @@
+             gtk_widget_hide(box);
+         g_list_free(k);
+     }
++    Win *ow = win_by_id(op->win);
++    if (ow && op->made && op->dest && ow->dir && g_file_equal(op->dest, ow->dir)
++        && (op->kind == OP_COPY || op->kind == OP_MOVE || op->kind == OP_LINK)) {
++        op->made = g_list_reverse(op->made);
++        select_made(ow, op->made);
++    }
++    g_list_free_full(op->made, g_free);
+     GtkWindow *par = parent_for(op->win);
+     if (op->error) {
+         char *msg = op->nerrors > 1
+@@ -5730,6 +5822,7 @@
+         g_object_unref(w->load_cancel);
+     }
+     monitor_stop(w);
++    select_more_clear(w);
+     dnd_reset(w);
+     dnd_scroll_stop(w);
+     pending_clear(w);
