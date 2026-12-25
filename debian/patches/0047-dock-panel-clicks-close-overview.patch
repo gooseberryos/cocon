@@ -1,0 +1,271 @@
+Description: dock, panel: a click that opens something closes the overview
+ The overview and the app grid (cocon-dash) stay above every window, so an
+ app opened from the dock, or quick settings, the calendar and the power
+ dialog opened from the panel, came up with the dash still open. The dock and
+ the panel now send its window a close request first, which hides it. With
+ the overview open, a click on a running app always brings its window up.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-25
+---
+--- a/dash/CHANGELOG.md
++++ b/dash/CHANGELOG.md
+@@ -4,6 +4,7 @@
+ - The overview follows the desktop: a three-finger swipe, the desktop
+   strip or a key switches the desktop with the overview open, and the
+   windows of the new one slide in. The focus stays in the search field.
++- A close request hides the window (the dock and the panel send it).
+ - The app grid opens straight at its final layout. The window was shown
+   at its last or default size (800x600) and made fullscreen afterwards,
+   so the first frames showed fewer columns and the tiles jumped when the
+--- a/dash/README.md
++++ b/dash/README.md
+@@ -62,7 +62,9 @@
+ desktop. Typing searches the applications (the app grid page). A second swipe
+ up opens the app grid, swipes down go back to the overview, then close.
+ A swipe left or right (or any other desktop switch) keeps the overview open:
+-the windows of the new desktop slide in.
++the windows of the new desktop slide in. A click in the dock or the panel that
++opens something closes the overview or the app grid (they send its window a
++close request).
+ `--toggle`, `--show`, the dock's Show Applications and the panel's button
+ open the app grid directly.
+ 
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -1719,6 +1719,14 @@
+     return TRUE;
+ }
+ 
++/* A close request hides the dash, it is never destroyed: the dock and the
++ * panel send one when a click there opens something. */
++static gboolean on_win_delete(GtkWidget *w, GdkEvent *e, gpointer u) {
++    (void)w; (void)e; (void)u;
++    dash_hide();
++    return TRUE;
++}
++
+ static gboolean g_bg_press = FALSE;
+ 
+ /* Click on background: close on RELEASE, both halves eaten. Hiding on
+@@ -1982,6 +1990,7 @@
+     gtk_window_set_type_hint(GTK_WINDOW(g_win), GDK_WINDOW_TYPE_HINT_NORMAL);
+     gtk_window_set_default_size(GTK_WINDOW(g_win), 800, 600);
+     g_signal_connect(g_win, "draw", G_CALLBACK(on_win_draw), NULL);
++    g_signal_connect(g_win, "delete-event", G_CALLBACK(on_win_delete), NULL);
+ 
+     /* GNOME-overview style, lightweight (embedded CSS); the colors are in
+      * dash_theme_css() */
+--- a/dock/CHANGELOG.md
++++ b/dock/CHANGELOG.md
+@@ -1,6 +1,8 @@
+ # CHANGELOG — cocon-dock
+ 
+ ## [Unreleased]
++- A click that opens an app, a window or the preferences closes the
++  overview or the app grid (cocon-dash).
+ - Autostart entry: `X-Cocon-Respawn=true`, cocon-session restarts the
+   dock after a crash.
+ - LXTaz is now **Cocon**: lxtaz-dock becomes cocon-dock (binary, ids, icons,
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -116,6 +116,7 @@
+ static guint g_fav_debounce = 0; /* coalesce monitor event bursts */
+ static guint g_apps_debounce = 0; /* same, for installed apps changes */
+ static void prefs_show(void);
++static gboolean dash_close(void);
+ static gboolean app_click(CoconFav *a);
+ static GPtrArray *g_running;        /* CoconFav* with windows, not favorites (borrowed) */
+ static void running_forget(void);
+@@ -479,6 +480,7 @@
+ }
+ 
+ static void launch_fav(CoconFav *a) {
++    dash_close();
+     GError *err = NULL;
+     if (launch_su(a->info, &err)) {
+         if (err) {
+@@ -1246,13 +1248,42 @@
+         SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+ }
+ 
++/* The overview or the app grid (cocon-dash) is above every window: close it
++ * when a click here opens something. Its window is in _NET_CLIENT_LIST only
++ * while it is shown. TRUE when it was open. */
++static gboolean dash_close(void) {
++    if (!g_xdpy) return FALSE;
++    Atom actual = None;
++    int fmt = 0;
++    unsigned long n = 0, extra = 0;
++    unsigned char *data = NULL;
++    if (XGetWindowProperty(g_xdpy, DefaultRootWindow(g_xdpy),
++            xa("_NET_CLIENT_LIST"), 0, 1024, False, XA_WINDOW,
++            &actual, &fmt, &n, &extra, &data) != Success || !data)
++        return FALSE;
++    gboolean open = FALSE;
++    for (unsigned long i = 0; i < n && !open; i++) {
++        Window w = ((Window *)data)[i];
++        XClassHint ch = { 0 };
++        if (!XGetClassHint(g_xdpy, w, &ch)) continue;
++        open = !g_strcmp0(ch.res_name, "cocon-dash");
++        if (ch.res_name) XFree(ch.res_name);
++        if (ch.res_class) XFree(ch.res_class);
++        if (open) send_root_message(w, "_NET_CLOSE_WINDOW", CurrentTime, 2);
++    }
++    XFree(data);
++    XFlush(g_xdpy);
++    return open;
++}
++
+ /* A click on a running app: its top window comes up (on its desktop);
+  * already focused: the next of its windows, or down to the task bar when
+- * it has one. FALSE: not running, launch it. */
++ * it has one. With the overview open its top window always comes up.
++ * FALSE: not running, launch it. */
+ static gboolean app_click(CoconFav *a) {
+     if (!g_xdpy || !a->nwin) return FALSE;
+     Window act = active_window(), w = a->wins[a->nwin - 1];
+-    if (a->focused && act) {
++    if (!dash_close() && a->focused && act) {
+         if (a->nwin == 1) {
+             XIconifyWindow(g_xdpy, act, DefaultScreen(g_xdpy));
+             XFlush(g_xdpy);
+@@ -1393,6 +1424,7 @@
+ /* The dock settings (on/off, icon size, favorites) live in cocon-prefs,
+  * page Dock: one editor for the dock and the dash favorites. */
+ static void prefs_show(void) {
++    dash_close();
+     GError *e = NULL;
+     if (!g_spawn_command_line_async("cocon-prefs dock", &e)) {
+         g_printerr("cocon-dock: cocon-prefs: %s\n", e->message);
+--- a/panel/CHANGELOG.md
++++ b/panel/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased (2026-11-20)
+ 
++- A click that opens something (quick settings, calendar, power dialog,
++  window button, tray icon, preferences) closes the overview or the app
++  grid (cocon-dash).
+ - Notification hint `x-cocon-open-entry`: a click opens the
+   `desktop-entry` app, from the popup or the history, with no sender
+   process waiting.
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -415,6 +415,37 @@
+     xmsg(w, A_ACTIVE, 2, gtk_get_current_event_time(), 0);
+ }
+ 
++/* The window of another Cocon tool while it is shown, else None: mapped,
++ * it is in _NET_CLIENT_LIST (hidden, it leaves the list). */
++static Window tool_window(const char *name) {
++    unsigned long n = 0;
++    Window *list = (Window *)xprop(g_root, A_CLIENT_LIST, XA_WINDOW, &n);
++    if (!list) return None;
++    Window found = None;
++    GdkDisplay *gd = gdk_display_get_default();
++    for (unsigned long i = 0; i < n && !found; i++) {
++        XClassHint ch = { NULL, NULL };
++        gdk_x11_display_error_trap_push(gd);
++        Status ok = XGetClassHint(g_xdpy, list[i], &ch);
++        gdk_x11_display_error_trap_pop_ignored(gd);
++        if (!ok) continue;
++        if (ch.res_name && strcmp(ch.res_name, name) == 0) found = list[i];
++        if (ch.res_class) XFree(ch.res_class);
++        if (ch.res_name) XFree(ch.res_name);
++    }
++    XFree(list);
++    return found;
++}
++
++/* The overview or the app grid (cocon-dash) is above every window: close it
++ * when a click here opens something. TRUE when it was open. */
++static gboolean dash_close(void) {
++    Window w = tool_window("cocon-dash");
++    if (w == None) return FALSE;
++    xmsg(w, xa("_NET_CLOSE_WINDOW"), CurrentTime, 2, 0);
++    return TRUE;
++}
++
+ static void win_minimize(Window w) {
+     GdkDisplay *gd = gdk_display_get_default();
+     gdk_x11_display_error_trap_push(gd);
+@@ -560,7 +591,7 @@
+     Window w = GPOINTER_TO_SIZE(u);
+     Task *t = task_find(w);
+     if (!t) return;
+-    if (w == g_active && !t->hidden)
++    if (!dash_close() && w == g_active && !t->hidden)
+         win_minimize(w);
+     else
+         win_activate(w);
+@@ -1862,6 +1893,7 @@
+     if (g_cal && gtk_widget_get_visible(g_cal)) { cal_hide(); return; }
+     /* this very click took the focus away and closed it: stay closed */
+     if (g_get_monotonic_time() - g_cal_hidden_at < 300 * 1000) return;
++    dash_close();
+     cal_show(u);
+ }
+ 
+@@ -1877,7 +1909,7 @@
+ 
+ /* the overview first, like Super; the dock's button opens the app grid */
+ static void on_dash(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-dash --toggle-overview"); }
+-static void on_leave(GtkButton *b, gpointer u) { (void)b; (void)u; spawn("cocon-logout"); }
++static void on_leave(GtkButton *b, gpointer u) { (void)b; (void)u; dash_close(); spawn("cocon-logout"); }
+ 
+ static gboolean on_start_scroll(GtkWidget *w, GdkEventScroll *e, gpointer u) {
+     (void)w; (void)u;
+@@ -2642,26 +2674,9 @@
+     gtk_widget_show_all(g_tip);
+ }
+ 
+-/* Quick settings (cocon-ctrl) is open: its window is mapped, so it is
+- * in _NET_CLIENT_LIST (hidden, it is unmapped and leaves the list). */
++/* Quick settings (cocon-ctrl) is open */
+ static gboolean ctrl_open(void) {
+-    unsigned long n = 0;
+-    Window *list = (Window *)xprop(g_root, A_CLIENT_LIST, XA_WINDOW, &n);
+-    if (!list) return FALSE;
+-    gboolean open = FALSE;
+-    GdkDisplay *gd = gdk_display_get_default();
+-    for (unsigned long i = 0; i < n && !open; i++) {
+-        XClassHint ch = { NULL, NULL };
+-        gdk_x11_display_error_trap_push(gd);
+-        Status ok = XGetClassHint(g_xdpy, list[i], &ch);
+-        gdk_x11_display_error_trap_pop_ignored(gd);
+-        if (!ok) continue;
+-        open = ch.res_name && strcmp(ch.res_name, "cocon-ctrl") == 0;
+-        if (ch.res_class) XFree(ch.res_class);
+-        if (ch.res_name) XFree(ch.res_name);
+-    }
+-    XFree(list);
+-    return open;
++    return tool_window("cocon-ctrl") != None;
+ }
+ 
+ static gboolean on_status_tooltip(GtkWidget *w, gint x, gint y, gboolean kbd,
+@@ -2719,6 +2734,7 @@
+ 
+ static void on_status_clicked(GtkButton *b, gpointer u) {
+     (void)b; (void)u;
++    dash_close();
+     spawn("cocon-ctrl --toggle");
+ }
+ 
+@@ -3446,6 +3462,7 @@
+     (void)w;
+     Sni *s = u;
+     if (e->type != GDK_BUTTON_PRESS || !s->owner) return TRUE;
++    dash_close();
+     int x = e->x_root, y = e->y_root;
+     if (g_sni_ev) gdk_event_free(g_sni_ev);
+     g_sni_ev = gdk_event_copy((GdkEvent *)e);   /* menus open on the reply */
+@@ -3527,6 +3544,7 @@
+  * the panel settings live in cocon-prefs. */
+ static void on_prefs_item(GtkMenuItem *it, gpointer u) {
+     (void)it; (void)u;
++    dash_close();
+     spawn("cocon-prefs panel");
+ }
+ 

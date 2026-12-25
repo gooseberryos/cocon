@@ -1,3 +1,15 @@
+cocon (0~hg20261215.r259-11) unstable; urgency=medium
+
+  * New patch 0046: the overview follows the desktop. A three-finger swipe
+    left or right, the desktop strip or a key switches the desktop with the
+    overview open, and the windows of the new one slide in; the focus stays
+    in the search field.
+  * New patch 0047: with the overview or the app grid open, a click on the
+    dock or the top panel that opens something (an app, quick settings, the
+    calendar, the power dialog) closes it.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Fri, 25 Dec 2026 21:30:00 +0530
+
 cocon (0~hg20261215.r259-10) unstable; urgency=medium
 
   * New patch 0045: cocon-files selects the pasted items, like Nautilus.

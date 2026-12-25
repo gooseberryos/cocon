@@ -38,3 +38,5 @@
 0043-session-activation-environment.patch
 0044-panel-notification-opens-app.patch
 0045-files-select-pasted-items.patch
+0046-dash-overview-follows-desktop.patch
+0047-dock-panel-clicks-close-overview.patch
