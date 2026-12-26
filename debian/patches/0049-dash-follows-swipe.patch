@@ -1,0 +1,493 @@
+Description: the dash follows a swipe between the overview and the app grid
+ cocon-gestures sends the movement of the fingers to the dash, which moves
+ pictures of the two pages with them. A swipe let go too early goes back.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+
+--- a/dash/README.md	2026-12-26 16:56:44.655195653 +0530
++++ b/dash/README.md	2026-12-26 18:59:40.927295728 +0530
+@@ -61,6 +61,12 @@
+ to switch to the window, its x button closes it; a desktop button switches
+ desktop. Typing searches the applications (the app grid page). A second swipe
+ up opens the app grid, swipes down go back to the overview, then close.
++Between the overview and the app grid the pages follow the fingers; let go
++before halfway they go back, a quick flick always finishes. `cocon-gestures`
++sends the movement to the window named in the root window's `_COCON_DASH`,
++as `_COCON_DASH_SWIPE` messages. The dash moves pictures of the two pages
++(about 24 MB at 1920x1080, freed when the page has settled). With GTK's
++animations off the page changes when the fingers lift.
+ A swipe left or right (or any other desktop switch) keeps the overview open:
+ the windows of the new desktop slide in. A click in the dock or the panel that
+ opens something closes the overview or the app grid (they send its window a
+--- a/dash/src/cocon-dash.c	2026-12-26 16:56:44.659195522 +0530
++++ b/dash/src/cocon-dash.c	2026-12-26 17:03:07.646311660 +0530
+@@ -30,6 +30,7 @@
+ #include <X11/Xatom.h>
+ #include <X11/extensions/Xcomposite.h>
+ #include <cairo-xlib.h>
++#include <math.h>
+ #include <pthread.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -932,8 +933,32 @@
+     gtk_container_add(GTK_CONTAINER(g_ov_pages), scroll);
+ }
+ 
++/* the windows the overview was made for, bottom to top; NULL = closed since */
++static GBytes *g_ov_made = NULL;
++
++static GBytes *stacking_list(void) {
++    unsigned long n = 0;
++    long *list = prop_list(xroot(), "_NET_CLIENT_LIST_STACKING", XA_WINDOW, &n);
++    GBytes *b = g_bytes_new(list, list ? n * sizeof(long) : 0);
++    if (list) XFree(list);
++    return b;
++}
++
++/* still right: the same desktop and windows as when it was made */
++static gboolean overview_current(void) {
++    if (!g_ov_made || g_ov_refresh ||
++        g_ov_desk != prop_long(xroot(), "_NET_CURRENT_DESKTOP", XA_CARDINAL, 0))
++        return FALSE;
++    GBytes *now = stacking_list();
++    gboolean same = g_bytes_equal(now, g_ov_made);
++    g_bytes_unref(now);
++    return same;
++}
++
+ static void overview_refresh(void) {
+     if (!g_windows) return;
++    g_clear_pointer(&g_ov_made, g_bytes_unref);
++    g_ov_made = stacking_list();
+     Window root = xroot();
+     long cur = prop_long(root, "_NET_CURRENT_DESKTOP", XA_CARDINAL, 0);
+     long count = prop_long(root, "_NET_NUMBER_OF_DESKTOPS", XA_CARDINAL, 1);
+@@ -1012,8 +1037,55 @@
+ 
+ static gboolean show_sync(gpointer u); /* defined with the grid, below */
+ static void reload_apps(void);
++static gboolean on_win_draw(GtkWidget *w, cairo_t *cr, gpointer u);
++
++/* Between the overview and the app grid the dash follows a three-finger
++ * swipe up or down (cocon-gestures sends the movement). Both pages are
++ * drawn once, to pictures, and only these move: laying out and drawing the
++ * grid for every frame would be too slow without a GPU. The pictures are
++ * freed when the page has settled. */
++#define FOLLOW_DIST 300.0     /* touchpad units from one page to the other */
++#define FOLLOW_FLING 300.0    /* units per second: finishes a short swipe */
++#define FOLLOW_SETTLE 200.0   /* ms from one page to the other, fingers lifted */
++
++static struct {
++    gboolean on;
++    gboolean up;              /* overview to app grid, else back */
++    double at;                /* 0 = the page left, 1 = the page coming */
++    double from, to;          /* settling */
++    gint64 start;
++    guint tick;               /* 0 = under the fingers */
++    cairo_surface_t *old, *new, *bg;
++    int frames;               /* COCON_DASH_DEBUG: drawn, and the longest */
++    gint64 last, gap, begin;  /* time between two; time to get ready (us) */
++} g_follow;
++
++/* tell cocon-gestures which page is shown: _COCON_DASH on the root window */
++static void publish_page(int page) {
++    Atom a = XInternAtom(xdpy(), "_COCON_DASH", False);
++    if (!page || !g_win || !gtk_widget_get_realized(g_win)) {
++        XDeleteProperty(xdpy(), xroot(), a);
++        return;
++    }
++    long v[2] = { (long)GDK_WINDOW_XID(gtk_widget_get_window(g_win)), page };
++    XChangeProperty(xdpy(), xroot(), a, XA_CARDINAL, 32, PropModeReplace,
++                    (unsigned char *)v, 2);
++}
++
++static void follow_free(void) {
++    if (g_follow.tick) gtk_widget_remove_tick_callback(g_stack, g_follow.tick);
++    g_clear_pointer(&g_follow.old, cairo_surface_destroy);
++    g_clear_pointer(&g_follow.new, cairo_surface_destroy);
++    g_clear_pointer(&g_follow.bg, cairo_surface_destroy);
++    memset(&g_follow, 0, sizeof g_follow);
++    gtk_stack_set_transition_type(GTK_STACK(g_stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
++    gtk_widget_queue_draw(g_win);
++}
+ 
+ static void dash_hide(void) {
++    if (g_follow.on) follow_free();
++    publish_page(0);
++    g_clear_pointer(&g_ov_made, g_bytes_unref);
+     if (g_win && gtk_widget_is_visible(g_win))
+         gtk_widget_hide(g_win);
+     if (g_ov_refresh) { g_source_remove(g_ov_refresh); g_ov_refresh = 0; }
+@@ -1032,6 +1104,7 @@
+ 
+ static void set_page(const char *name) {
+     if (!g_stack) return;
++    if (g_follow.on) follow_free();   /* a key or a click during the swipe */
+     /* both pages are drawn on the dimmed wallpaper (on_win_draw), like
+      * GNOME's overview and app grid */
+     gtk_style_context_add_class(gtk_widget_get_style_context(g_win), "ov");
+@@ -1108,6 +1181,7 @@
+     g_timeout_add(60, focus_dash, NULL);
+     g_timeout_add(250, focus_dash, NULL);
+     if (g_search) gtk_widget_grab_focus(g_search);
++    publish_page(page_is("apps") ? 2 : 1);
+ }
+ 
+ /* the app grid */
+@@ -1180,6 +1254,164 @@
+     }
+ }
+ 
++static cairo_surface_t *follow_surface(GtkWidget *w) {
++    return gdk_window_create_similar_surface(gtk_widget_get_window(g_win),
++        CAIRO_CONTENT_COLOR_ALPHA, MAX(1, gtk_widget_get_allocated_width(w)),
++        MAX(1, gtk_widget_get_allocated_height(w)));
++}
++
++static cairo_surface_t *page_picture(void) {
++    GtkWidget *page = gtk_stack_get_visible_child(GTK_STACK(g_stack));
++    cairo_surface_t *s = follow_surface(page);
++    cairo_t *cr = cairo_create(s);
++    gtk_widget_draw(page, cr);
++    cairo_destroy(cr);
++    return s;
++}
++
++static gboolean on_stack_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
++    (void)u;
++    if (!g_follow.on) return FALSE;
++    /* the first frame: the page coming has its layout now */
++    if (!g_follow.new) g_follow.new = page_picture();
++    double h = gtk_widget_get_allocated_height(w), at = g_follow.at;
++    double dir = g_follow.up ? 1 : -1;
++    cairo_save(cr);
++    cairo_rectangle(cr, 0, 0, gtk_widget_get_allocated_width(w), h);
++    cairo_clip(cr);
++    if (at < 1) {
++        cairo_set_source_surface(cr, g_follow.old, 0, round(-dir * at * h));
++        cairo_paint_with_alpha(cr, 1 - at);
++    }
++    if (at > 0) {
++        cairo_set_source_surface(cr, g_follow.new, 0, round(dir * (1 - at) * h));
++        cairo_paint_with_alpha(cr, at);
++    }
++    cairo_restore(cr);
++    gint64 now = g_get_monotonic_time();
++    if (g_follow.frames++) g_follow.gap = MAX(g_follow.gap, now - g_follow.last);
++    g_follow.last = now;
++    return TRUE;   /* not the page itself */
++}
++
++static gboolean follow_begin(void) {
++    if (!dash_visible() || !gtk_widget_get_mapped(g_stack)) return FALSE;
++    if (gtk_stack_get_transition_running(GTK_STACK(g_stack))) return FALSE;
++    gboolean anim = TRUE;
++    g_object_get(gtk_settings_get_default(), "gtk-enable-animations", &anim, NULL);
++    gboolean up = page_is("overview");
++    /* without a compositor the windows' pictures need a moment to be there */
++    if (!anim || (!up && !composited() && !g_redirected)) return FALSE;
++
++    gint64 t = g_get_monotonic_time();
++    cairo_surface_t *old = page_picture();
++    cairo_surface_t *bg = follow_surface(g_win);
++    cairo_t *cr = cairo_create(bg);
++    on_win_draw(g_win, cr, NULL);
++    cairo_destroy(cr);
++
++    gtk_stack_set_transition_type(GTK_STACK(g_stack), GTK_STACK_TRANSITION_TYPE_NONE);
++    if (up) {
++        if (g_apps_dirty) { reload_apps(); refilter(); }
++        set_page("apps");
++        /* the grid's columns follow its real width: lay it out now, before
++         * its picture is taken */
++        GtkAllocation a;
++        gtk_widget_get_allocation(g_stack, &a);
++        gtk_widget_size_allocate(g_stack, &a);
++        show_sync(NULL);
++    } else {
++        overview_redirect(TRUE);
++        /* making the windows' pictures takes a moment, the fingers would
++         * be ahead: keep them when nothing changed */
++        gboolean keep = overview_current();
++        if (!keep) g_ov_desk = -1;
++        set_page("overview");
++        if (!keep) overview_refresh();
++    }
++    g_follow.on = TRUE;
++    g_follow.up = up;
++    g_follow.old = old;
++    g_follow.bg = bg;
++    g_follow.begin = g_get_monotonic_time() - t;
++    gtk_widget_queue_draw(g_win);
++    return TRUE;
++}
++
++/* the swipe is over and the page has settled */
++static void follow_done(void) {
++    gboolean stay = g_follow.to >= 1, up = g_follow.up;
++    if (getenv("COCON_DASH_DEBUG"))
++        g_printerr("cocon-dash-debug: followed, ready in %.0f ms, %d frames, longest gap %.0f ms\n",
++            g_follow.begin / 1000.0, g_follow.frames, g_follow.gap / 1000.0);
++    if (!stay) {
++        /* let go too early: the page left comes back */
++        gtk_stack_set_transition_type(GTK_STACK(g_stack), GTK_STACK_TRANSITION_TYPE_NONE);
++        g_follow.on = FALSE;   /* set_page would set the cross-fade again */
++        set_page(up ? "overview" : "apps");
++    }
++    follow_free();
++    if (stay) dash_present();
++}
++
++static gboolean follow_tick(GtkWidget *w, GdkFrameClock *c, gpointer u) {
++    (void)u;
++    gint64 now = gdk_frame_clock_get_frame_time(c);
++    if (!g_follow.start) g_follow.start = now;
++    double way = ABS(g_follow.to - g_follow.from);
++    double ms = MAX(80, FOLLOW_SETTLE * way);
++    double t = (now - g_follow.start) / 1000.0 / ms;
++    if (t >= 1 || way <= 0) {
++        g_follow.tick = 0;
++        follow_done();
++        return G_SOURCE_REMOVE;
++    }
++    double left = 1 - t;
++    g_follow.at = g_follow.to + (g_follow.from - g_follow.to) * left * left * left;
++    gtk_widget_queue_draw(w);
++    return G_SOURCE_CONTINUE;
++}
++
++/* _COCON_DASH_SWIPE from cocon-gestures: begin, move, end, cancel; how far
++ * the fingers went (down is positive); their speed at the end */
++static GdkFilterReturn on_swipe_message(GdkXEvent *xev, GdkEvent *ev, gpointer u) {
++    (void)ev; (void)u;
++    static Atom a_swipe = None;
++    static gboolean refused = FALSE;
++    XEvent *e = xev;
++    if (e->type != ClientMessage) return GDK_FILTER_CONTINUE;
++    if (a_swipe == None) a_swipe = XInternAtom(xdpy(), "_COCON_DASH_SWIPE", False);
++    if (e->xclient.message_type != a_swipe) return GDK_FILTER_CONTINUE;
++    long phase = e->xclient.data.l[0];
++    double dy = e->xclient.data.l[1], v = e->xclient.data.l[2];
++    if (phase == 0) {
++        if (g_follow.on) follow_done();   /* still settling from the last one */
++        refused = !dash_visible() || page_is("overview") != (dy < 0) || !follow_begin();
++        return GDK_FILTER_REMOVE;
++    }
++    if (refused) {
++        /* not followed: the whole step at the end */
++        if (phase == 2 && ABS(dy) >= 60) dash_swipe(dy < 0);
++        if (phase >= 2) refused = FALSE;
++        return GDK_FILTER_REMOVE;
++    }
++    if (!g_follow.on || g_follow.tick) return GDK_FILTER_REMOVE;
++    double sign = g_follow.up ? -1 : 1;
++    g_follow.at = CLAMP(sign * dy / FOLLOW_DIST, 0, 1);
++    if (phase == 1) {
++        gtk_widget_queue_draw(g_stack);
++        return GDK_FILTER_REMOVE;
++    }
++    v *= sign;
++    g_follow.from = g_follow.at;
++    if (phase == 3) g_follow.to = 0;
++    else if (ABS(v) >= FOLLOW_FLING) g_follow.to = v > 0;
++    else g_follow.to = g_follow.at >= 0.5;
++    publish_page((g_follow.to >= 1) == g_follow.up ? 2 : 1);
++    g_follow.tick = gtk_widget_add_tick_callback(g_stack, follow_tick, NULL, NULL);
++    return GDK_FILTER_REMOVE;
++}
++
+ /* thread-safe callback from the X11 thread: Super = the overview */
+ static gboolean toggle_in_main(gpointer u) {
+     (void)u;
+@@ -1951,6 +2183,11 @@
+     (void)u;
+     if (!gtk_style_context_has_class(gtk_widget_get_style_context(w), "ov"))
+         return FALSE;
++    if (g_follow.bg) {
++        cairo_set_source_surface(cr, g_follow.bg, 0, 0);
++        cairo_paint(cr);
++        return FALSE;
++    }
+     if (!g_ov_wall && g_mon_rect.width > 0)
+         g_ov_wall = wallpaper_picture(&g_mon_rect);
+     int ww = gtk_widget_get_allocated_width(w), wh = gtk_widget_get_allocated_height(w);
+@@ -2128,6 +2365,7 @@
+     g_stack = gtk_stack_new();
+     gtk_stack_set_transition_type(GTK_STACK(g_stack), GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+     gtk_stack_set_transition_duration(GTK_STACK(g_stack), 150);
++    g_signal_connect(g_stack, "draw", G_CALLBACK(on_stack_draw), NULL);
+     gtk_box_pack_start(GTK_BOX(vbox), g_stack, TRUE, TRUE, 0);
+ 
+     GtkWidget *ovbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 16);
+@@ -2380,6 +2618,8 @@
+     fav_watch();
+     build_ui();
+     watch_desktop();
++    gtk_widget_realize(g_win);
++    gdk_window_add_filter(gtk_widget_get_window(g_win), on_swipe_message, NULL);
+     refilter();
+     debug_dump_counts();
+     if (g_daemon) {
+--- a/dash/src/Makefile	2026-12-26 16:56:44.595197620 +0530
++++ b/dash/src/Makefile	2026-12-26 16:57:22.777945331 +0530
+@@ -8,7 +8,7 @@
+ CC      ?= gcc
+ CFLAGS  ?= -O2 -Wall -Wextra
+ CFLAGS  += $(shell pkg-config --cflags gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib)
+-LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib) -lpthread
++LIBS    := $(shell pkg-config --libs gtk+-3.0 gio-unix-2.0 x11 xtst xcomposite cairo-xlib) -lm -lpthread
+ 
+ PREFIX  ?= /usr
+ BINDIR  ?= $(PREFIX)/bin
+--- a/gestures/README.md	2026-12-26 16:56:44.655195653 +0530
++++ b/gestures/README.md	2026-12-26 18:59:40.927295728 +0530
+@@ -10,7 +10,9 @@
+ |---|---|
+ | left / right | next / previous desktop (no wrap-around); an open overview stays and shows it |
+ | up | `cocon-dash --swipe-up`: the overview, then the app grid |
+-| down | `cocon-dash --swipe-down`: close the overview or the grid |
++| down | `cocon-dash --swipe-down`: back from the grid to the overview, then close |
++
++Between the overview and the app grid the dash follows the fingers.
+ 
+ It reads XInput 2.4 gesture events, which X.Org 21.1 and later deliver with
+ the libinput driver. A passive grab of swipe gestures on the root window
+--- a/gestures/src/cocon-gestures.c	2026-12-26 16:56:44.635196308 +0530
++++ b/gestures/src/cocon-gestures.c	2026-12-26 16:56:44.703194079 +0530
+@@ -6,7 +6,10 @@
+  *   - left / right: the next / previous desktop, without wrapping around
+  *     (the content follows the fingers, as in GNOME);
+  *   - up: `cocon-dash --swipe-up` (the overview, then the app grid);
+- *   - down: `cocon-dash --swipe-down` (closes the overview or the grid).
++ *   - down: `cocon-dash --swipe-down` (back from the grid to the overview,
++ *     then closed);
++ *   - between the overview and the app grid the dash follows the fingers:
++ *     it gets the movement as _COCON_DASH_SWIPE client messages.
+  *
+  * A passive grab of swipe gestures on the root window brings every swipe
+  * here, whatever the window under the pointer selects. Pinch gestures and
+@@ -51,6 +54,8 @@
+ 
+ /* accumulated movement (pixels, accelerated) that makes a swipe */
+ #define SWIPE_MIN 60.0
++/* movement (touchpad units, not accelerated) that settles its direction */
++#define SWIPE_LOCK 16.0
+ /* how close to a screen edge (pixels) the pointer snaps a dragged window */
+ #define EDGE 6
+ 
+@@ -151,6 +156,58 @@
+         perror("cocon-gestures: cocon-dash");
+ }
+ 
++/* The dash says on the root window which page it shows, in _COCON_DASH:
++ * its window, and 1 for the overview or 2 for the app grid. Between these
++ * two it follows the fingers: the window to send the movement to, or None
++ * when a swipe in this direction is done as a whole at its end. */
++static Window dash_follows(Display *d, Window root, int up) {
++    long v[2];
++    XWindowAttributes a;
++    if (get_longs(d, root, "_COCON_DASH", XA_CARDINAL, v, 2) != 2) return None;
++    if (v[1] != (up ? 1 : 2)) return None;
++    /* the property of a dash that crashed */
++    if (!XGetWindowAttributes(d, (Window)v[0], &a) || a.map_state != IsViewable) return None;
++    return (Window)v[0];
++}
++
++enum { FOLLOW_BEGIN, FOLLOW_MOVE, FOLLOW_END, FOLLOW_CANCEL };
++
++/* dy: how far the fingers are from the start, down is positive; v: their
++ * speed at the end, in units per second */
++static void follow(Display *d, Window w, int phase, double dy, double v) {
++    XEvent e;
++    memset(&e, 0, sizeof e);
++    e.xclient.type = ClientMessage;
++    e.xclient.window = w;
++    e.xclient.message_type = XInternAtom(d, "_COCON_DASH_SWIPE", False);
++    e.xclient.format = 32;
++    e.xclient.data.l[0] = phase;
++    e.xclient.data.l[1] = lround(dy);
++    e.xclient.data.l[2] = lround(v);
++    XSendEvent(d, w, False, NoEventMask, &e);
++    XFlush(d);
++}
++
++/* the last movements of a swipe, for its speed when the fingers lift */
++#define TRAIL 32
++#define TRAIL_MS 150
++static struct { Time t; double y; } trail[TRAIL];
++static int trail_n;
++
++static void trail_add(Time t, double y) {
++    trail[trail_n % TRAIL].t = t;
++    trail[trail_n % TRAIL].y = y;
++    trail_n++;
++}
++
++static double trail_speed(Time now, double y) {
++    for (int i = trail_n > TRAIL ? trail_n - TRAIL : 0; i < trail_n; i++) {
++        Time age = now - trail[i % TRAIL].t;
++        if (age <= TRAIL_MS) return age ? (y - trail[i % TRAIL].y) * 1000.0 / age : 0;
++    }
++    return 0;   /* the fingers rested before they lifted */
++}
++
+ /* ---------- geometry ---------- */
+ 
+ static int x_error;
+@@ -691,6 +748,9 @@
+     XSync(d, False);
+ 
+     double dx = 0, dy = 0;
++    double ux = 0, uy = 0, from = 0;   /* not accelerated; where following began */
++    int locked = 0;                    /* the direction is settled */
++    Window dash = None;                /* it follows this swipe */
+     Drag drag;
+     memset(&drag, 0, sizeof drag);
+     for (;;) {
+@@ -720,12 +780,30 @@
+             drag_motion(d, &drag, 0);
+             break;
+         case XI_GestureSwipeBegin:
+-            dx = dy = 0;
++            if (dash != None) follow(d, dash, FOLLOW_CANCEL, 0, 0);
++            dx = dy = ux = uy = 0;
++            locked = 0;
++            dash = None;
++            trail_n = 0;
+             break;
+         case XI_GestureSwipeUpdate: {
+             XIGestureSwipeEvent *g = e.xcookie.data;
+             dx += g->delta_x;
+             dy += g->delta_y;
++            ux += g->delta_unaccel_x;
++            uy += g->delta_unaccel_y;
++            trail_add(g->time, uy);
++            if (!locked && hypot(ux, uy) >= SWIPE_LOCK) {
++                locked = 1;
++                if (fabs(uy) > fabs(ux) && g->detail >= 3 && g->detail <= 4)
++                    dash = dash_follows(d, root, uy < 0);
++                if (dash != None) {
++                    from = uy;
++                    follow(d, dash, FOLLOW_BEGIN, uy < 0 ? -1 : 1, 0);
++                }
++            } else if (dash != None) {
++                follow(d, dash, FOLLOW_MOVE, uy - from, 0);
++            }
+             break;
+         }
+         case XI_GestureSwipeEnd: {
+@@ -735,6 +813,14 @@
+             if (debug)
+                 fprintf(stderr, "cocon-gestures: %d fingers dx=%.0f dy=%.0f%s\n",
+                         fingers, dx, dy, cancelled ? " (cancelled)" : "");
++            if (dash != None) {
++                double v = trail_speed(g->time, uy);
++                if (debug)
++                    fprintf(stderr, "cocon-gestures: followed, %.0f units, %.0f/s\n", uy - from, v);
++                follow(d, dash, cancelled ? FOLLOW_CANCEL : FOLLOW_END, uy - from, v);
++                dash = None;
++                break;
++            }
+             if (cancelled || fingers < 3 || fingers > 4) break;
+             if (fabs(dx) >= fabs(dy) && fabs(dx) >= SWIPE_MIN)
+                 switch_desktop(d, root, dx < 0 ? 1 : -1);
