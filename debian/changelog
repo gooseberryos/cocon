@@ -1,3 +1,11 @@
+cocon (0~hg20261215.r259-16) unstable; urgency=medium
+
+  * New patch 0054: the Wi-Fi switch of the quick settings does not lose a
+    click or do the opposite of it when it is clicked while the status is
+    being read.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Sat, 26 Dec 2026 22:40:00 +0530
+
 cocon (0~hg20261215.r259-15) unstable; urgency=medium
 
   * New patches 0051 and 0052, from upstream (r260, r264): the clock of the

@@ -1,0 +1,62 @@
+Description: cocon-ctrl: the Wi-Fi switch does not lose or reverse a click
+ The 2 s poll could read the radio before NetworkManager had switched it
+ and turn the switch back: the next click asked for the state it already
+ had. The wanted state is held until NetworkManager reports it (5 s at
+ most), as for Bluetooth. A poll during the slide of a switch also ended
+ the slide, and GTK applies a click only at its end: the click was lost
+ and the handle stayed on the wrong side.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-26
+---
+--- a/ctrl/src/cocon-ctrl.c
++++ b/ctrl/src/cocon-ctrl.c
+@@ -137,6 +137,8 @@
+ static volatile gboolean g_other_key = FALSE;
+ static gint64 g_bt_settle_until = 0; /* skip BT resync right after a toggle */
+ static gint g_bt_want = -1;          /* wanted BT state while settling */
++static gint64 g_wifi_settle_until = 0; /* the same for the Wi-Fi switch */
++static gint g_wifi_want = -1;
+ 
+ static gboolean dbg(void) {
+     return getenv("COCON_CTRL_DEBUG") != NULL;
+@@ -2425,6 +2427,10 @@
+ /* ---------- stats refresh (2 s poll, fast local commands only) ---------- */
+ 
+ static void set_switch_blocked(GtkSwitch *sw, gboolean active) {
++    /* GTK applies a click when the slide of the switch ends, and setting
++     * even the state it has ends the slide: the click would be lost */
++    if (gtk_switch_get_active(sw) == active)
++        return;
+     g_syncing = TRUE;
+     gtk_switch_set_active(sw, active);
+     g_syncing = FALSE;
+@@ -2532,6 +2538,18 @@
+     /* Wi-Fi row: hidden without Wi-Fi hardware */
+     WifiInfo w = wifi_info();
+     char *wtxt = NULL;
++    /* NetworkManager takes a moment to switch the radio: a poll that still
++     * reads the old state must not turn the switch back, the next click
++     * would then ask for the state it already has */
++    if (g_wifi_want >= 0) {
++        if (w.up == (gboolean)g_wifi_want
++                || g_get_monotonic_time() >= g_wifi_settle_until) {
++            g_wifi_want = -1;
++        } else {
++            w.up = g_wifi_want;
++            w.essid[0] = '\0';
++        }
++    }
+     if (w.up && w.essid[0]) {
+         int pct = (w.qual_max > 0) ? w.qual * 100 / w.qual_max : -1;
+         wtxt = (pct >= 0)
+@@ -2700,6 +2718,9 @@
+     if (nm_running()) {
+         /* the radio; NetworkManager joins the known networks itself */
+         wifi_set(on);
++        g_wifi_want = on;
++        g_wifi_settle_until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
++        gtk_label_set_text(GTK_LABEL(g_wifi_sub), on ? _("On") : _("Off"));
+         if (!on)
+             net_list_close();
+         g_timeout_add(1500, on_poll_once, NULL);
