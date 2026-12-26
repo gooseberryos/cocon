@@ -1,0 +1,29 @@
+Description: cocon-panel: the clock follows a time zone change
+ At the next tick, without a restart. Not when the session has TZ set.
+Author: Christophe Lincoln <pankso@slitaz.org>
+Origin: upstream, https://hg.slitaz.org/cocon/rev/a11ca3e02a97
+Last-Update: 2026-12-26
+---
+--- a/panel/CHANGELOG.md
++++ b/panel/CHANGELOG.md
+@@ -2,6 +2,8 @@
+ 
+ ## Unreleased (2026-11-20)
+ 
++- Clock: follows a change of time zone (`/etc/localtime`) at the next
++  tick, no restart. Not when the session has `TZ` set.
+ - A click that opens something (quick settings, calendar, power dialog,
+   window button, tray icon, preferences) closes the overview or the app
+   grid (cocon-dash).
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -794,6 +794,9 @@ static char *tfmt(GDateTime *dt, const char *fmt) {
+     time_t t = (time_t)g_date_time_to_unix(dt);
+     struct tm tm;
+     char buf[256];
++    /* localtime_r alone keeps the zone read at startup: tzset() sees a new
++     * /etc/localtime, the clock follows a zone change at the next tick */
++    tzset();
+     localtime_r(&t, &tm);
+     if (!strftime(buf, sizeof buf, fmt, &tm))
+         return g_strdup("");

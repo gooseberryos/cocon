@@ -1,3 +1,13 @@
+cocon (0~hg20261215.r259-15) unstable; urgency=medium
+
+  * New patches 0051 and 0052, from upstream (r260, r264): the clock of the
+    panel follows a time zone change; Files does not list the system
+    partition as one more disk when it is mounted as /dev/root.
+  * New patch 0053: cocon-dock --activate N opens the Nth app of the dock or
+    brings its window up, for Super+1 to 9. Settings > Shortcuts lists it.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Sat, 26 Dec 2026 22:00:00 +0530
+
 cocon (0~hg20261215.r259-14) unstable; urgency=medium
 
   * New patch 0050: the app grid shows all the apps, without the category

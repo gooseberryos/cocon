@@ -1,0 +1,98 @@
+Description: cocon-dock: --activate N, for Super+1 to Super+9
+ As in GNOME: launches the Nth favorite, or brings its window up (on its
+ desktop); pressed again, the next of its windows. It never minimizes.
+ cocon-prefs lists it, and Super+PgUp/PgDn, when rc.xml has them.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-26
+---
+--- a/dock/CHANGELOG.md
++++ b/dock/CHANGELOG.md
+@@ -1,6 +1,8 @@
+ # CHANGELOG — cocon-dock
+ 
+ ## [Unreleased]
++- `--activate N`, for Super+1...9: launches the Nth favorite, or brings its
++  window up; again: the next of its windows.
+ - A click that opens an app, a window or the preferences closes the
+   overview or the app grid (cocon-dash).
+ - Autostart entry: `X-Cocon-Respawn=true`, cocon-session restarts the
+--- a/dock/src/cocon-dock.c
++++ b/dock/src/cocon-dock.c
+@@ -1511,6 +1511,17 @@ static void on_theme_changed(GObject *o, GParamSpec *p, gpointer data) {
+     g_idle_add(dock_theme_css, NULL);
+ }
+ 
++/* Super+1...9 (--activate N), as GNOME's: the Nth favorite. Not running:
++ * launched; else its window comes up, and again the next of its windows.
++ * Unlike a click it never minimizes. */
++static void fav_activate(int n) {
++    running_scan();         /* the poll may be half a second old */
++    if (n < 1 || (guint)n > g_order->len) return;
++    CoconFav *a = g_order->pdata[n - 1];
++    if (a->nwin == 1 && a->focused) { dash_close(); return; }
++    if (!app_click(a)) launch_fav(a);
++}
++
+ static void on_apps_clicked(GtkButton *b, gpointer u) {
+     (void)b; (void)u;
+     GError *e = NULL;
+@@ -1792,6 +1803,7 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl,
+     char **argv = g_application_command_line_get_arguments(cl, &argc);
+     gboolean do_toggle = FALSE, do_show = FALSE, do_hide = FALSE;
+     gboolean do_quit = FALSE, do_prefs = FALSE;
++    int activate = -1;  /* --activate N, checked in fav_activate() */
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--toggle")) do_toggle = TRUE;
+         else if (!strcmp(argv[i], "--show")) do_show = TRUE;
+@@ -1799,6 +1811,8 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl,
+         else if (!strcmp(argv[i], "--quit") || !strcmp(argv[i], "-q")) do_quit = TRUE;
+         else if (!strcmp(argv[i], "--daemon")) g_daemon = TRUE;
+         else if (!strcmp(argv[i], "--prefs")) do_prefs = TRUE;
++        else if (!strcmp(argv[i], "--activate") && i + 1 < argc)
++            activate = atoi(argv[++i]);
+         else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
+             g_icon_size = clamp_size(atoi(argv[++i]));
+             g_size_cli = TRUE;
+@@ -1806,6 +1820,12 @@ static gint on_cmdline(GApplication *app, GApplicationCommandLine *cl,
+     }
+     g_strfreev(argv);
+     if (do_quit) { g_application_quit(app); return 0; }
++    if (activate >= 0) {
++        fav_activate(activate);
++        /* no dock running (switched off): this process was only for the key */
++        if (!g_daemon && !gtk_widget_get_visible(g_win)) g_application_quit(app);
++        return 0;
++    }
+     if (g_size_cli && g_box) rebuild_dock();
+     if (do_hide) dock_hide();
+     else if (do_show) dock_show();
+--- a/prefs/CHANGELOG.md
++++ b/prefs/CHANGELOG.md
+@@ -3,7 +3,8 @@
+ ## Unreleased (2026-11-29)
+ 
+ - Applications: App grid section, "Show categories" (`dash.conf`), off by
+-  default. Shortcuts: Super+H, minimize the window.
++  default. Shortcuts: Super+H, minimize the window; Super+1…9, the dock;
++  Super+PgUp/PgDn, the desktops.
+ - Appearance: Accent row under Mode, six dots (SliTaz orange, blue,
+   green, purple, burgundy, slate) running `cocon-ctrl --accent`; the dot
+   in use follows the theme name. Wallpaper sections moved up, right
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -1850,12 +1850,14 @@ static const Shortcut shortcuts[] = {
+     { "@cocon-dash", NULL, "Super", N_("Applications (Dash)") },
+     { "@cocon-ctrl", NULL, "Ctrl+Super", N_("Quick settings") },
+     { "key=\"A-Tab\"", NULL, "Alt+Tab", N_("Switch between windows") },
++    { "key=\"W-1\"", NULL, "Super+1…9", N_("Open an application of the dock") },
+     { "key=\"A-F4\"", NULL, "Alt+F4", N_("Close the window") },
+     { "key=\"W-h\"", NULL, "Super+H", N_("Minimize the window") },
+     { "key=\"W-d\"", NULL, "Super+D", N_("Show the desktop") },
+     { "key=\"W-l\"", NULL, "Super+L", N_("Lock the screen") },
+     { "key=\"Print\"", NULL, "Print", N_("Screenshot (with Alt: the window, Shift: an area)") },
+     { "key=\"W-F1\"", NULL, "Super+F1…F4", N_("Go to desktop 1 to 4") },
++    { "key=\"W-Page_Up\"", NULL, "Super+PgUp/PgDn", N_("Previous or next desktop") },
+     { "key=\"C-A-Left\"", NULL, "Ctrl+Alt+←/→", N_("Previous or next desktop") },
+     { "button=\"Up\"", "Desktop", "Wheel", N_("On the desktop: previous or next desktop") },
+     { "button=\"A-Up\"", "Frame", "Alt+Wheel", N_("On a window: previous or next desktop") },
