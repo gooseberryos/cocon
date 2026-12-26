@@ -1,0 +1,83 @@
+Description: cocon-dash: the search hint does not flash
+ GtkEntry draws its placeholder only while it does not have the focus. The
+ focus comes to the search field a moment after the dash opens, and leaves it
+ for a moment when the desktop changes: the text appeared and disappeared, and
+ the border changed colour. The dash now draws the hint itself, until
+ something is typed, as in GNOME; the border keeps the accent colour.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-26
+---
+--- a/dash/CHANGELOG.md
++++ b/dash/CHANGELOG.md
+@@ -1,6 +1,8 @@
+ # CHANGELOG — cocon-dash
+ 
+ ## [Unreleased]
++- The search field's hint stays until something is typed, and its border
++  keeps one colour: both flashed when the dash opened or the desktop changed.
+ - The overview follows the desktop: a three-finger swipe, the desktop
+   strip or a key switches the desktop with the overview open, and the
+   windows of the new one slide in. The focus stays in the search field.
+--- a/dash/src/cocon-dash.c
++++ b/dash/src/cocon-dash.c
+@@ -1974,6 +1974,37 @@
+     return FALSE;
+ }
+ 
++/* The search field's hint. GtkEntry draws its own placeholder only without
++ * the focus: it flashed when the dash opened and when the desktop changed,
++ * until the focus came (back) to the field. Drawn here it stays until
++ * something is typed, as in GNOME. */
++static gboolean g_preedit = FALSE;   /* an input method is composing text */
++
++static void on_search_preedit(GtkEntry *e, const char *text, gpointer u) {
++    (void)u;
++    g_preedit = text && *text;
++    gtk_widget_queue_draw(GTK_WIDGET(e));
++}
++
++static gboolean on_search_draw(GtkWidget *w, cairo_t *cr, gpointer u) {
++    GtkEntry *e = GTK_ENTRY(w);
++    if (gtk_entry_get_text_length(e) > 0 || g_preedit) return FALSE;
++    GdkRectangle area;
++    int x, y;
++    gtk_entry_get_text_area(e, &area);
++    gtk_entry_get_layout_offsets(e, &x, &y);
++    PangoLayout *l = gtk_widget_create_pango_layout(w, u);
++    pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
++    pango_layout_set_width(l, MAX(0, area.width - 4) * PANGO_SCALE);
++    cairo_save(cr);
++    cairo_set_source_rgba(cr, 1, 1, 1, 0.55);   /* the dash is always dark */
++    cairo_move_to(cr, x + 4, y);                /* clear of the text cursor */
++    pango_cairo_show_layout(cr, l);
++    cairo_restore(cr);
++    g_object_unref(l);
++    return FALSE;
++}
++
+ static void build_ui(void) {
+     g_win = gtk_application_window_new(g_app);
+     gtk_window_set_title(GTK_WINDOW(g_win), "Cocon Dash");
+@@ -2027,8 +2058,7 @@
+         "#cocon-dash.ov button.thumb-close { background: #3c3b37; color: #ffffff; }"
+         "#cocon-dash.ov button.thumb-close image { color: #ffffff; -gtk-icon-style: symbolic; }"
+         "#cocon-dash.ov entry, #cocon-dash.ov entry:backdrop { background: rgba(255,255,255,0.12);"
+-        " color: #ffffff; border-color: rgba(255,255,255,0.22); box-shadow: none; }"
+-        "#cocon-dash.ov entry:focus { border-color: @theme_selected_bg_color; }"
++        " color: #ffffff; border-color: @theme_selected_bg_color; box-shadow: none; }"
+         "#cocon-dash.ov entry image { color: rgba(255,255,255,0.8); }"
+         "#cocon-dash.ov button.top { color: #ffffff; }"
+         /* the app grid on the dimmed wallpaper: light labels */
+@@ -2070,8 +2100,9 @@
+     gtk_box_pack_start(GTK_BOX(center), spacer, FALSE, FALSE, 0);
+     g_search = gtk_search_entry_new();
+     gtk_widget_set_size_request(g_search, 480, -1);
+-    gtk_entry_set_placeholder_text(GTK_ENTRY(g_search),
+-        _("Type to search for an application…"));
++    g_signal_connect_after(g_search, "draw", G_CALLBACK(on_search_draw),
++        (gpointer)_("Type to search for an application…"));
++    g_signal_connect(g_search, "preedit-changed", G_CALLBACK(on_search_preedit), NULL);
+     gtk_box_pack_start(GTK_BOX(center), g_search, TRUE, TRUE, 0);
+     GtkWidget *tops = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+     gtk_box_pack_start(GTK_BOX(center), tops, FALSE, FALSE, 0);
