@@ -1,0 +1,136 @@
+Description: cocon-dm: Restart and Shut down wait for a running update
+ As patch 0056 for the login screen: logind refuses while apt installs
+ packages, for root too, and the login screen only came back. It now says
+ so and waits; the same button again, or a login, gives it up.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/dm/CHANGELOG.md
++++ b/dm/CHANGELOG.md
+@@ -1,6 +1,9 @@
+ # cocon-dm changelog
+ 
+ ## [Unreleased]
++- Restart and Shut down while an update is installed (a logind "block"
++  lock) only brought the login screen back: it now says so, waits, and
++  the action follows. The same button again, or a login, gives it up.
+ - Login screen as the lock screen: no card behind the user and password
+   fields; the fields dark glass with a visible edge, an accent ring when
+   focused and a red one on the field an error is about, cleared when
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
+@@ -219,6 +219,9 @@
+     GdkPixbuf *splash;  /* the boot splash X kept on screen, faded out */
+     gint64 fade_start;  /* frame time of the fade's first frame */
+     double splash_alpha;
++    const char *power;  /* "reboot"/"poweroff" waiting for an update */
++    guint power_timer;
++    int power_clear;    /* looks in a row without a shutdown lock */
+ } Greeter;
+ 
+ /* ---------- boot splash cross-fade ----------
+@@ -642,8 +645,40 @@
+     gtk_style_context_remove_class(gtk_widget_get_style_context(GTK_WIDGET(e)), "wrong");
+ }
+ 
+-static void power(GtkButton *b, Greeter *g) {
+-    const char *what = g_object_get_data(G_OBJECT(b), "cocon-dm-power");
++/* What keeps logind from a restart or shutdown now ("block" locks, as apt
++ * takes when it installs packages), as a text, or NULL. The same as in
++ * cocon-logout. */
++static char *shutdown_blocker(void) {
++    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
++    if (!bus)
++        return NULL;
++    GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.login1",
++        "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
++        "ListInhibitors", NULL, G_VARIANT_TYPE("(a(ssssuu))"),
++        G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
++    char *text = NULL;
++    if (r) {
++        GVariantIter *it;
++        const char *what, *who, *why, *mode;
++        g_variant_get(r, "(a(ssssuu))", &it);
++        while (!text && g_variant_iter_next(it, "(&s&s&s&suu)", &what, &who,
++                                            &why, &mode, NULL, NULL)) {
++            char **w = g_strsplit(what, ":", -1);
++            if (!strcmp(mode, "block")
++                && g_strv_contains((const char *const *)w, "shutdown"))
++                text = !strcmp(who, "APT")
++                    ? g_strdup(_("Updates are being installed."))
++                    : g_strdup_printf("%s: %s", who, why);
++            g_strfreev(w);
++        }
++        g_variant_iter_free(it);
++        g_variant_unref(r);
++    }
++    g_object_unref(bus);
++    return text;
++}
++
++static void power_send(Greeter *g, const char *what) {
+     if (g->io) {
+         fprintf(g->io, "%s\n", what);
+         fflush(g->io);
+@@ -653,7 +688,60 @@
+     gtk_main_quit();
+ }
+ 
++/* give up a restart or shutdown that waits; TRUE when there was one */
++static gboolean power_cancel(Greeter *g) {
++    if (!g->power_timer)
++        return FALSE;
++    g_source_remove(g->power_timer);
++    g->power_timer = 0;
++    g->power = NULL;
++    greeter_message(g, NULL);
++    return TRUE;
++}
++
++static gboolean power_tick(gpointer data) {
++    Greeter *g = data;
++    char *why = shutdown_blocker();
++    if (why) {
++        g->power_clear = 0;
++        g_free(why);
++    } else if (++g->power_clear >= 3) {
++        /* an update can be more than one run of apt, with a gap between */
++        g->power_timer = 0;
++        power_send(g, g->power);
++        return G_SOURCE_REMOVE;
++    }
++    return G_SOURCE_CONTINUE;
++}
++
++/* logind refuses while an update is installed, for root too: say so and
++ * wait. The same button again, or a login, gives it up. */
++static void power(GtkButton *b, Greeter *g) {
++    const char *what = g_object_get_data(G_OBJECT(b), "cocon-dm-power");
++    const char *before = g->power;
++    if (power_cancel(g) && !strcmp(before, what))
++        return;
++    char *why = shutdown_blocker();
++    if (!why) {
++        power_send(g, what);
++        return;
++    }
++    char *text = g_strdup_printf("%s\n%s", why, !strcmp(what, "reboot")
++        ? _("The computer will restart then.")
++        : _("The computer will shut down then."));
++    greeter_message(g, text);
++    gtk_label_set_justify(GTK_LABEL(g->msg), GTK_JUSTIFY_CENTER);
++    gtk_label_set_line_wrap(GTK_LABEL(g->msg), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(g->msg), 32);
++    g_free(text);
++    g_free(why);
++    g->power = what;
++    g->power_clear = 0;
++    g->power_timer = g_timeout_add_seconds(1, power_tick, g);
++}
++
+ static void submit(Greeter *g) {
++    power_cancel(g);
+     char *user = greeter_user(g);
+     const char *pass = gtk_entry_get_text(GTK_ENTRY(g->pass));
+     const char *sid = g->sid;

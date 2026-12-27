@@ -48,3 +48,5 @@
 0053-dock-activate-favorite.patch
 0054-ctrl-wifi-switch-clicks.patch
 0055-panel-desktop-switcher.patch
+0056-logout-wait-for-update.patch
+0057-dm-power-waits-for-update.patch

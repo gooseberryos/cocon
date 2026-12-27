@@ -1,0 +1,248 @@
+Description: cocon-logout: wait for a running update instead of doing nothing
+ logind refuses a restart or shutdown while a program holds a "block"
+ lock, as apt does when it installs packages. The dialog had closed by
+ then and the error went to /dev/null: the button did nothing. Now a
+ dialog says what is in the way, waits, and the action runs when it is
+ finished; Cancel gives it up. Any other failure is told too.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/logout/CHANGELOG.md
++++ b/logout/CHANGELOG.md
+@@ -1,6 +1,9 @@
+ # CHANGELOG — cocon-logout
+ 
+ ## [Unreleased]
++- Restart and Shut Down during a package installation (or any other
++  logind "block" lock) did nothing, without a message: a dialog now waits
++  and the action runs when it is finished. Cancel gives it up.
+ - exit in Cocon: SIGTERM to `$COCON_SESSION_PID` (cocon-session ends its
+   children and the window manager), checked to be cocon-session first.
+ - LXTaz is now **Cocon**: lxtaz-logout becomes cocon-logout (binary, ids, icons,
+--- a/logout/README.md
++++ b/logout/README.md
+@@ -61,8 +61,13 @@
+ | exit | Cocon: `kill $COCON_SESSION_PID` (checked to be cocon-session), which ends its children and the window manager; LXDE: `kill $_LXSESSION_PID` + `openbox --exit`; openbox: `openbox --exit`; compiz: `killall compiz`; else `jwm -exit`, fallback `openbox --exit` |
+ | lock | `exec cocon-lock` (button hidden when cocon-lock is not installed) |
+ | suspend | `cocon-lock doas -n /usr/libexec/cocon-ctrl-helper suspend` (without `cocon-lock` when `[lock] suspend=false` in lock.conf); button shown only when `doas -n … can-suspend` passes |
+-| reboot | `reboot \|\| reboot -f` |
+-| halt | `poweroff \|\| poweroff -f` |
++| reboot | `systemctl reboot`, else `reboot \|\| reboot -f` |
++| halt | `systemctl poweroff`, else `poweroff \|\| poweroff -f` |
++
++logind refuses a restart or shutdown while a program holds a "block" lock
++(`systemd-inhibit --list`), as apt does when it installs packages. A dialog
++says what is in the way and waits; the action runs by itself afterwards,
++Cancel gives it up. When it fails for another reason, a message says so.
+ 
+ Debug: `COCON_LOGOUT_DEBUG=1` logs the chosen backend to stderr.
+ `LC_ALL=C` forces the English source strings.
+--- a/logout/src/cocon-logout.c
++++ b/logout/src/cocon-logout.c
+@@ -98,26 +98,6 @@
+     _exit(0);
+ }
+ 
+-/* Debian: reboot and poweroff are in /usr/sbin, outside a user's PATH,
+- * and as a user only systemctl may ask logind (polkit lets the active
+- * local session do it without a password). The SliTaz commands stay as
+- * the fallback. */
+-static void do_reboot(void) {
+-    if (dbg())
+-        g_printerr("cocon-logout: reboot\n");
+-    if (system("systemctl reboot 2>/dev/null") != 0 &&
+-        system("reboot 2>/dev/null") != 0)
+-        system("reboot -f 2>/dev/null");
+-}
+-
+-static void do_halt(void) {
+-    if (dbg())
+-        g_printerr("cocon-logout: halt\n");
+-    if (system("systemctl poweroff 2>/dev/null") != 0 &&
+-        system("poweroff 2>/dev/null") != 0)
+-        system("poweroff -f 2>/dev/null");
+-}
+-
+ /* logind's answer to CanSuspend etc.: "yes" (or "challenge", a password
+  * dialog) when the action is possible. FALSE without logind. */
+ static gboolean logind_can(const char *method) {
+@@ -138,6 +118,38 @@
+     return ok;
+ }
+ 
++/* What keeps logind from a restart or shutdown now: a text for the user,
++ * or NULL. Only "block" locks count, logind waits for "delay" itself. */
++static char *shutdown_blocker(void) {
++    GDBusConnection *bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
++    if (!bus)
++        return NULL;
++    GVariant *r = g_dbus_connection_call_sync(bus, "org.freedesktop.login1",
++        "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
++        "ListInhibitors", NULL, G_VARIANT_TYPE("(a(ssssuu))"),
++        G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
++    char *text = NULL;
++    if (r) {
++        GVariantIter *it;
++        const char *what, *who, *why, *mode;
++        g_variant_get(r, "(a(ssssuu))", &it);
++        while (!text && g_variant_iter_next(it, "(&s&s&s&suu)", &what, &who,
++                                            &why, &mode, NULL, NULL)) {
++            char **w = g_strsplit(what, ":", -1);
++            if (!strcmp(mode, "block")
++                && g_strv_contains((const char *const *)w, "shutdown"))
++                text = !strcmp(who, "APT")
++                    ? g_strdup(_("Updates are being installed."))
++                    : g_strdup_printf("%s: %s", who, why);
++            g_strfreev(w);
++        }
++        g_variant_iter_free(it);
++        g_variant_unref(r);
++    }
++    g_object_unref(bus);
++    return text;
++}
++
+ /* Lock: the session and its windows stay. cocon-lock is optional, the
+  * button only shows when it is installed. Our overlay is gone by now:
+  * sync so the X server has unmapped it before cocon-lock grabs. */
+@@ -234,11 +246,42 @@
+     g_printerr("cocon-logout: cannot run %s\n", argv[0]);
+ }
+ 
++static gboolean power_wait(Action a);
++static void power_failed(Action a);
++
++/* Debian: reboot and poweroff are in /usr/sbin, outside a user's PATH,
++ * and as a user only systemctl may ask logind (polkit lets the active
++ * local session do it without a password). The SliTaz commands stay as
++ * the fallback. logind refuses while a program holds a shutdown lock,
++ * as apt does when it installs packages: wait for it, never force. */
++static void do_power(Action a) {
++    gboolean re = a == ACT_REBOOT;
++    gboolean blocked;
++    if (dbg())
++        g_printerr("cocon-logout: %s\n", re ? "reboot" : "halt");
++    do {
++        if (!power_wait(a))
++            return;             /* cancelled */
++        if (system(re ? "systemctl reboot 2>/dev/null"
++                      : "systemctl poweroff 2>/dev/null") == 0)
++            return;
++        /* a lock taken just now: wait again */
++        char *why = shutdown_blocker();
++        blocked = why != NULL;
++        g_free(why);
++    } while (blocked);
++    if (system(re ? "reboot 2>/dev/null" : "poweroff 2>/dev/null") != 0 &&
++        system(re ? "reboot -f 2>/dev/null" : "poweroff -f 2>/dev/null") != 0)
++        power_failed(a);
++}
++
+ static void run_action(Action a) {
+     const char *name =
+         a == ACT_EXIT ? "exit" : a == ACT_REBOOT ? "reboot" :
+         a == ACT_LOCK ? "lock" : a == ACT_SUSPEND ? "suspend" : "halt";
+     if (opt_dryrun) {
++        if ((a == ACT_REBOOT || a == ACT_HALT) && !power_wait(a))
++            return;
+         /* NEVER execute in test mode: the live desktop shares our env
+          * (COCON_SESSION_PID would end the real session). */
+         g_printerr("cocon-logout: DRY-RUN %s (not executed)\n", name);
+@@ -246,8 +289,8 @@
+     }
+     switch (a) {
+     case ACT_EXIT:   do_exit();   break;
+-    case ACT_REBOOT: do_reboot(); break;
+-    case ACT_HALT:   do_halt();   break;
++    case ACT_REBOOT:
++    case ACT_HALT:   do_power(a); break;
+     case ACT_LOCK:   do_lock();   break;
+     case ACT_SUSPEND: do_suspend(); break;
+     default: break;
+@@ -476,6 +519,85 @@
+     return o.response == 1;
+ }
+ 
++/* ---------- something is in the way of a restart or shutdown ---------- */
++
++static GtkWidget *message_label(const char *text, const char *cls) {
++    GtkWidget *l = gtk_label_new(text);
++    gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
++    gtk_label_set_max_width_chars(GTK_LABEL(l), 44);
++    gtk_label_set_justify(GTK_LABEL(l), GTK_JUSTIFY_CENTER);
++    if (cls)
++        gtk_style_context_add_class(gtk_widget_get_style_context(l), cls);
++    return l;
++}
++
++typedef struct {
++    Overlay *o;
++    GtkWidget *why;
++    int clear;          /* looks in a row without a lock */
++} WaitCtx;
++
++static gboolean wait_tick(gpointer u) {
++    WaitCtx *c = u;
++    char *why = shutdown_blocker();
++    if (why) {
++        c->clear = 0;
++        gtk_label_set_text(GTK_LABEL(c->why), why);
++        g_free(why);
++    } else if (++c->clear >= 3) {
++        /* an update can be more than one run of apt, with a gap between */
++        c->o->response = 1;
++        gtk_main_quit();
++    }
++    return G_SOURCE_CONTINUE;
++}
++
++/* Returns TRUE when nothing is in the way (any more), FALSE when the
++ * user cancelled the wait. */
++static gboolean power_wait(Action a) {
++    char *why = shutdown_blocker();
++    if (!why)
++        return TRUE;
++    if (dbg())
++        g_printerr("cocon-logout: waiting (%s)\n", why);
++    Overlay o;
++    GtkWidget *box = overlay_begin(&o, action_icon(a));
++    GtkWidget *img = gtk_image_new_from_icon_name(
++        action_icon(a), GTK_ICON_SIZE_DIALOG);
++    gtk_image_set_pixel_size(GTK_IMAGE(img), 64);
++    gtk_box_pack_start(GTK_BOX(box), img, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), message_label(a == ACT_REBOOT
++        ? _("Waiting to restart") : _("Waiting to shut down"), "title"),
++        FALSE, FALSE, 0);
++    WaitCtx ctx = { &o, message_label(why, NULL), 0 };
++    g_free(why);
++    gtk_box_pack_start(GTK_BOX(box), ctx.why, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), message_label(a == ACT_REBOOT
++        ? _("The computer restarts by itself when this is finished.")
++        : _("The computer shuts down by itself when this is finished."), NULL),
++        FALSE, FALSE, 0);
++    GtkWidget *cancel = action_button(_("Cancel"), NULL, 0, &o);
++    gtk_widget_set_halign(cancel, GTK_ALIGN_CENTER);
++    gtk_box_pack_start(GTK_BOX(box), cancel, FALSE, FALSE, 6);
++    guint t = g_timeout_add_seconds(1, wait_tick, &ctx);
++    overlay_end(&o);
++    g_source_remove(t);
++    return o.response == 1;
++}
++
++static void power_failed(Action a) {
++    Overlay o;
++    GtkWidget *box = overlay_begin(&o, action_icon(a));
++    gtk_box_pack_start(GTK_BOX(box), message_label(a == ACT_REBOOT
++        ? _("The computer could not be restarted")
++        : _("The computer could not be shut down"), "title"),
++        FALSE, FALSE, 6);
++    GtkWidget *ok = action_button(_("OK"), NULL, 1, &o);
++    gtk_widget_set_halign(ok, GTK_ALIGN_CENTER);
++    gtk_box_pack_start(GTK_BOX(box), ok, FALSE, FALSE, 6);
++    overlay_end(&o);
++}
++
+ /* ---------- main action dialog ---------- */
+ 
+ /* One big round tile: the symbol in a circle, the name under it, as the

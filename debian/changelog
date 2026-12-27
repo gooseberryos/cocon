@@ -1,3 +1,13 @@
+cocon (0~hg20261215.r259-18) unstable; urgency=medium
+
+  * New patch 0056: Restart and Shut Down while updates are being installed
+    did nothing. A dialog now says so and waits; the computer restarts or
+    shuts down when the update is finished, unless the user cancels.
+  * New patch 0057: the same for the buttons of the login screen, where the
+    screen only came back.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Sun, 27 Dec 2026 19:30:00 +0530
+
 cocon (0~hg20261215.r259-17) unstable; urgency=medium
 
   * New patch 0055: a desktop switcher in the panel. When the desktop
