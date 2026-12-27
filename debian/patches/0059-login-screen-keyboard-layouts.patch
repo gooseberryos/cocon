@@ -1,0 +1,400 @@
+Description: keyboard layouts on the login screen
+ cocon-dm loads the layouts of /etc/default/keyboard when they changed
+ since the X server's udev data was read, and shows the one in use when
+ there are several; a click or Super+Space takes the next. cocon-prefs has
+ a "Login screen" row under the user's layouts that writes them there
+ (cocon-su, administrator password).
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -2076,6 +2076,168 @@
+     g_strfreev(now);
+ }
+ 
++/* ---------- the login screen's layouts: /etc/default/keyboard ----------
++ *
++ * Debian's own file: the X server, the console and the installer use it.
++ * Written by "cocon-prefs --xkb-set LAYOUTS VARIANTS" as root (cocon-su),
++ * the other settings in it stay. */
++#define SYS_KBD "/etc/default/keyboard"
++#define DM_CONF "/etc/cocon/dm.conf"
++
++/* the value of KEY in the file's text, "" without */
++static char *sys_kbd_get(const char *text, const char *key) {
++    char **l = g_strsplit(text ? text : "", "\n", -1), *out = NULL;
++    for (int i = 0; l[i]; i++) {
++        char *t = g_strstrip(l[i]);
++        gsize n = strlen(key);
++        if (strncmp(t, key, n) || t[n] != '=') continue;
++        t += n + 1;
++        n = strlen(t);
++        if (n > 1 && (*t == '"' || *t == '\'') && t[n - 1] == *t) {
++            t[n - 1] = '\0';
++            t++;
++        }
++        g_free(out);
++        out = g_strdup(t);
++    }
++    g_strfreev(l);
++    return out ? out : g_strdup("");
++}
++
++static void sys_kbd_put(GString *text, const char *key, const char *val) {
++    char **l = g_strsplit(text->str, "\n", -1);
++    GString *out = g_string_new(NULL);
++    gsize n = strlen(key);
++    gboolean done = FALSE;
++    for (int i = 0; l[i]; i++) {
++        gboolean ours = !strncmp(l[i], key, n) && l[i][n] == '=';
++        if (!ours) g_string_append_printf(out, "%s%s", l[i], l[i + 1] ? "\n" : "");
++        else if (!done) g_string_append_printf(out, "%s=\"%s\"\n", key, val);
++        done = done || ours;
++    }
++    if (!done) {
++        if (out->len && out->str[out->len - 1] != '\n') g_string_append_c(out, '\n');
++        g_string_append_printf(out, "%s=\"%s\"\n", key, val);
++    }
++    g_string_assign(text, out->str);
++    g_string_free(out, TRUE);
++    g_strfreev(l);
++}
++
++/* root: no GTK, nothing but layout names gets into a file the shell reads */
++static int xkb_set(int argc, char **argv) {
++    static const char *ok = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,";
++    if (argc != 4 || !*argv[2] || strspn(argv[2], ok) != strlen(argv[2])
++        || strspn(argv[3], ok) != strlen(argv[3])) {
++        g_printerr("cocon-prefs: --xkb-set LAYOUTS VARIANTS\n");
++        return 2;
++    }
++    char *old = NULL;
++    g_file_get_contents(SYS_KBD, &old, NULL, NULL);
++    GString *t = g_string_new(old ? old : "XKBMODEL=\"pc105\"\n");
++    char *opts = sys_kbd_get(old, "XKBOPTIONS"), **o = g_strsplit(opts, ",", -1);
++    GString *no = g_string_new(NULL);
++    for (int i = 0; o[i]; i++)
++        if (*o[i] && strcmp(o[i], XKB_SWITCH))
++            g_string_append_printf(no, "%s%s", no->len ? "," : "", o[i]);
++    if (strchr(argv[2], ','))
++        g_string_append_printf(no, "%s%s", no->len ? "," : "", XKB_SWITCH);
++    sys_kbd_put(t, "XKBLAYOUT", argv[2]);
++    sys_kbd_put(t, "XKBVARIANT", argv[3]);
++    sys_kbd_put(t, "XKBOPTIONS", no->str);
++    GError *e = NULL;
++    gboolean done = g_file_set_contents_full(SYS_KBD, t->str, t->len,
++        G_FILE_SET_CONTENTS_CONSISTENT | G_FILE_SET_CONTENTS_DURABLE, 0644, &e);
++    if (!done) {
++        g_printerr("cocon-prefs: %s\n", e->message);
++        g_error_free(e);
++    }
++    g_strfreev(o);
++    g_free(opts);
++    g_free(old);
++    g_string_free(no, TRUE);
++    g_string_free(t, TRUE);
++    return done ? 0 : 1;
++}
++
++/* "us", "in(mal)" -> "us,in" and ",mal" */
++static void layouts_split(char **l, char **lay, char **var) {
++    GString *a = g_string_new(NULL), *b = g_string_new(NULL);
++    for (int i = 0; l[i]; i++) {
++        gsize n = strcspn(l[i], "(");
++        if (i) {
++            g_string_append_c(a, ',');
++            g_string_append_c(b, ',');
++        }
++        g_string_append_len(a, l[i], n);
++        if (l[i][n]) g_string_append_len(b, l[i] + n + 1, strcspn(l[i] + n + 1, ")"));
++    }
++    *lay = g_string_free(a, FALSE);
++    *var = g_string_free(b, FALSE);
++}
++
++static void on_login_done(GPid pid, gint status, gpointer u) {
++    (void)u;
++    g_spawn_close_pid(pid);
++    if (!g_win) return;
++    layouts_fill();
++    if (status != 0)
++        gtk_label_set_text(GTK_LABEL(g_lay_note), _("The login screen was not changed."));
++}
++
++static void on_login_use(GtkButton *b, gpointer u) {
++    (void)u;
++    char **l = layouts_now(), *lay, *var;
++    layouts_split(l, &lay, &var);
++    char *self = g_file_read_link("/proc/self/exe", NULL);
++    const char *argv[] = { "cocon-su", self ? self : "cocon-prefs", "--xkb-set", lay, var, NULL };
++    GPid pid;
++    GError *e = NULL;
++    if (g_spawn_async(NULL, (char **)argv + (geteuid() == 0), NULL,
++                      G_SPAWN_SEARCH_PATH | G_SPAWN_DO_NOT_REAP_CHILD, NULL, NULL, &pid, &e)) {
++        gtk_widget_set_sensitive(GTK_WIDGET(b), FALSE);
++        g_child_watch_add(pid, on_login_done, NULL);
++    } else {
++        gtk_label_set_text(GTK_LABEL(g_lay_note), e->message);
++        g_error_free(e);
++    }
++    g_free(self);
++    g_free(lay);
++    g_free(var);
++    g_strfreev(l);
++}
++
++/* last row of the list: what the login screen has, a button to use the
++ * same there */
++static void login_row(char **l) {
++    char *text = NULL;
++    if (!g_file_test(DM_CONF, G_FILE_TEST_EXISTS)
++        || !g_file_get_contents(SYS_KBD, &text, NULL, NULL)) return;
++    char *sl = sys_kbd_get(text, "XKBLAYOUT"), *sv = sys_kbd_get(text, "XKBVARIANT");
++    char **a = g_strsplit(sl, ",", -1), **v = g_strsplit(sv, ",", -1);
++    guint nv = g_strv_length(v), n = g_strv_length(l);
++    gboolean same = g_strv_length(a) == n;
++    GString *names = g_string_new(NULL);
++    for (guint i = 0; a[i]; i++) {
++        char *id = i < nv && *v[i] ? g_strdup_printf("%s(%s)", a[i], v[i]) : g_strdup(a[i]);
++        Layout *k = layout_find(id);
++        g_string_append_printf(names, "%s%s", i ? ", " : "", k ? k->name : id);
++        same = same && !strcmp(id, l[i]);
++        g_free(id);
++    }
++    GtkWidget *b = gtk_button_new_with_label(_("Use These"));
++    gtk_widget_set_tooltip_text(b, _("Needs the administrator password"));
++    gtk_widget_set_sensitive(b, !same);
++    g_signal_connect(b, "clicked", G_CALLBACK(on_login_use), NULL);
++    row(g_lay_list, _("Login screen"), same ? _("The same layouts") : names->str, b);
++    g_string_free(names, TRUE);
++    g_strfreev(a);
++    g_strfreev(v);
++    g_free(sl);
++    g_free(sv);
++    g_free(text);
++}
++
+ static GtkWidget *layout_button(const char *icon, const char *tip, GCallback cb, int i,
+                                 gboolean on) {
+     GtkWidget *b = gtk_button_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
+@@ -2103,6 +2265,7 @@
+         row(g_lay_list, k ? k->name : l[i], d, h);
+         g_free(d);
+     }
++    login_row(l);
+     gtk_widget_set_sensitive(g_lay_add, n < MAX_LAYOUTS && xdpy() && have("setxkbmap"));
+     gtk_label_set_text(GTK_LABEL(g_lay_note), n > 1
+         ? _("Super+Space changes the layout, or a click on its name in the panel.")
+@@ -2422,7 +2585,6 @@
+  * already, and the greeter then preselects the last session) and "Save" runs `cocon-su cocon-prefs --dm-set KEY=VALUE…`: one password
+  * (doas or su) for the whole change, and as root prefs only takes those
+  * keys with checked plain values. Run as root, prefs writes it at once. */
+-#define DM_CONF "/etc/cocon/dm.conf"
+ 
+ static const char *dm_keys[] = { "autologin-user", "autologin-session", NULL };
+ static GtkWidget *g_dm_combo[2], *g_dm_save, *g_dm_note;
+@@ -3157,6 +3319,10 @@
+     if (argc > 1 && !strcmp(argv[1], "--dm-set"))
+         return geteuid() == 0 ? dm_set(argc, argv) : 1;
+ 
++    /* root side of "Login screen: Use These": no GTK */
++    if (argc > 1 && !strcmp(argv[1], "--xkb-set"))
++        return geteuid() == 0 ? xkb_set(argc, argv) : 1;
++
+     /* login: apply and leave, no instance, no window */
+     if (argc > 1 && !strcmp(argv[1], "--apply")) {
+         gdk_set_allowed_backends("x11");
+--- a/dm/src/cocon-dm.c
++++ b/dm/src/cocon-dm.c
+@@ -222,6 +222,8 @@
+     const char *power;  /* "reboot"/"poweroff" waiting for an update */
+     guint power_timer;
+     int power_clear;    /* looks in a row without a shutdown lock */
++    GtkWidget *kbd;     /* keyboard layout in use, with several only */
++    char **kbd_names;   /* EN, ML */
+ } Greeter;
+ 
+ /* ---------- boot splash cross-fade ----------
+@@ -912,12 +914,164 @@
+     XFlush(x);
+ }
+ 
++/* ---------- keyboard layouts ----------
++ *
++ * /etc/default/keyboard, which cocon-prefs writes. The X server has it
++ * from udev, as it was when the computer started: load it again when it
++ * changed since. With several layouts a button shows the one in use; a
++ * click or Super+Space takes the next. */
++#define SYS_KBD "/etc/default/keyboard"
++#define XKB_XML "/usr/share/X11/xkb/rules/evdev.xml"
++#define XKB_SWITCH "grp:win_space_toggle"
++#define XKB_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-,"
++
++static int xkb_event = -1;
++
++/* KEY's value, "" without it or with anything but layout names in it */
++static char *kbd_conf(const char *text, const char *key) {
++    char *pat = g_strdup_printf("^%s=[\"']?([^\"'\\n]*)[\"']?\\s*$", key), *v = NULL;
++    GRegex *re = g_regex_new(pat, G_REGEX_MULTILINE, 0, NULL);
++    GMatchInfo *m = NULL;
++    if (g_regex_match(re, text, 0, &m))
++        v = g_match_info_fetch(m, 1);
++    g_match_info_free(m);
++    g_regex_unref(re);
++    g_free(pat);
++    if (v && strspn(v, XKB_CHARS ":") != strlen(v))
++        g_clear_pointer(&v, g_free);
++    return v ? v : g_strdup("");
++}
++
++/* first group of the pattern in text, or NULL */
++static char *match1(const char *text, const char *pat) {
++    GRegex *re = g_regex_new(pat, G_REGEX_DOTALL, 0, NULL);
++    GMatchInfo *m = NULL;
++    char *v = re && g_regex_match(re, text, 0, &m) ? g_match_info_fetch(m, 1) : NULL;
++    g_match_info_free(m);
++    if (re) g_regex_unref(re);
++    return v;
++}
++
++/* "ML" for in(mal): the short name in the XKB rules, else the layout's */
++static char *kbd_name(const char *xml, const char *lay, const char *var) {
++    char *out = NULL;
++    char *p = g_strdup_printf("<layout>\\s*<configItem[^>]*>\\s*(<name>%s</name>.*?</layout>)", lay);
++    char *l = xml ? match1(xml, p) : NULL;
++    g_free(p);
++    if (l && *var) {
++        p = g_strdup_printf("<variant>\\s*<configItem[^>]*>\\s*<name>%s</name>(.*?)</configItem>", var);
++        char *v = match1(l, p);
++        out = v ? match1(v, "<shortDescription>(.*?)</shortDescription>") : NULL;
++        g_free(v);
++        g_free(p);
++    }
++    if (l && !out) {
++        char *c = match1(l, "^(.*?)</configItem>");
++        out = c ? match1(c, "<shortDescription>(.*?)</shortDescription>") : NULL;
++        g_free(c);
++    }
++    g_free(l);
++    char *up = g_utf8_strup(out ? out : lay, -1);
++    g_free(out);
++    return up;
++}
++
++static void kbd_show(Greeter *g) {
++    XkbStateRec st;
++    Display *x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
++    if (g->kbd && XkbGetState(x, XkbUseCoreKbd, &st) == Success
++        && st.group < g_strv_length(g->kbd_names))
++        gtk_button_set_label(GTK_BUTTON(g->kbd), g->kbd_names[st.group]);
++}
++
++static GdkFilterReturn kbd_filter(GdkXEvent *xev, GdkEvent *ev, gpointer g) {
++    (void)ev;
++    if (xkb_event >= 0 && ((XEvent *)xev)->type == xkb_event)
++        kbd_show(g);
++    return GDK_FILTER_CONTINUE;
++}
++
++static void kbd_next(GtkButton *b, Greeter *g) {
++    (void)b;
++    XkbStateRec st;
++    Display *x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
++    if (XkbGetState(x, XkbUseCoreKbd, &st) != Success)
++        return;
++    XkbLockGroup(x, XkbUseCoreKbd, (st.group + 1) % g_strv_length(g->kbd_names));
++    XFlush(x);
++}
++
++/* before the greeter's own keymap use: load the file, find the names */
++static void kbd_load(Greeter *g) {
++    char *text = NULL;
++    if (!GDK_IS_X11_DISPLAY(gdk_display_get_default())
++        || !g_file_get_contents(SYS_KBD, &text, NULL, NULL))
++        return;
++    Display *x = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
++    char *lay = kbd_conf(text, "XKBLAYOUT"), *var = kbd_conf(text, "XKBVARIANT");
++    char *opt = kbd_conf(text, "XKBOPTIONS"), *model = kbd_conf(text, "XKBMODEL");
++    gboolean several = strchr(lay, ',') != NULL;
++    if (several && !strstr(opt, "grp:")) {
++        char *t = g_strconcat(opt, *opt ? "," : "", XKB_SWITCH, NULL);
++        g_free(opt);
++        opt = t;
++    }
++    /* what the server has: rules, model, layout, variant, options */
++    Atom type;
++    int fmt;
++    unsigned long n = 0, left;
++    unsigned char *v = NULL;
++    char *have[5] = { "", "", "", "", "" };
++    if (XGetWindowProperty(x, DefaultRootWindow(x), XInternAtom(x, "_XKB_RULES_NAMES", False),
++                           0, 1024, False, AnyPropertyType, &type, &fmt, &n, &left, &v) == Success && v) {
++        char *p = (char *)v, *end = p + n;       /* Xlib adds a final NUL */
++        for (int i = 0; i < 5 && p < end; i++, p += strlen(p) + 1)
++            have[i] = p;
++    }
++    if (*lay && (strcmp(lay, have[2]) || strcmp(var, have[3]) || strcmp(opt, have[4]))) {
++        const char *argv[] = { "setxkbmap", "-model", *model ? model : "pc105", "-layout", lay,
++                               "-variant", var, "-option", "", "-option", opt, NULL };
++        if (!*opt)
++            argv[9] = NULL;
++        g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
++                     NULL, NULL, NULL, NULL);
++    }
++    XkbLockGroup(x, XkbUseCoreKbd, 0);   /* the session before may have switched */
++    if (v)
++        XFree(v);
++    if (several) {
++        char *xml = NULL, **l = g_strsplit(lay, ",", 4), **w = g_strsplit(var, ",", 4);
++        guint nl = g_strv_length(l), nw = g_strv_length(w);
++        g_file_get_contents(XKB_XML, &xml, NULL, NULL);
++        g->kbd_names = g_new0(char *, nl + 1);
++        for (guint i = 0; i < nl; i++)
++            g->kbd_names[i] = kbd_name(xml, l[i], i < nw ? w[i] : "");
++        g_free(xml);
++        g_strfreev(l);
++        g_strfreev(w);
++        int op, err, maj = XkbMajorVersion, min = XkbMinorVersion;
++        if (XkbQueryExtension(x, &op, &xkb_event, &err, &maj, &min)) {
++            XkbSelectEventDetails(x, XkbUseCoreKbd, XkbStateNotify, XkbGroupStateMask,
++                                  XkbGroupStateMask);
++            gdk_window_add_filter(NULL, kbd_filter, g);
++        } else {
++            xkb_event = -1;
++        }
++    }
++    g_free(lay);
++    g_free(var);
++    g_free(opt);
++    g_free(model);
++    g_free(text);
++}
++
+ static int greeter_main(int fd) {
+     Greeter g = { 0 };
+     if (fd >= 0)
+         g.io = fdopen(fd, "r+");
+     signal(SIGPIPE, SIG_IGN);
+     gtk_init(NULL, NULL);
++    kbd_load(&g);
+     numlock_set();
+     sessions_load();
+ 
+@@ -1032,6 +1186,15 @@
+                      _("Restart"), "reboot"), FALSE, FALSE, 4);
+     g.session = session_button(&g);
+     gtk_box_pack_end(GTK_BOX(bar), g.session, FALSE, FALSE, 4);
++    if (g.kbd_names) {
++        g.kbd = gtk_button_new_with_label(g.kbd_names[0]);
++        gtk_style_context_add_class(gtk_widget_get_style_context(g.kbd), "pill");
++        gtk_widget_set_focus_on_click(g.kbd, FALSE);
++        gtk_widget_set_tooltip_text(g.kbd, _("Keyboard layout (Super+Space)"));
++        g_signal_connect(g.kbd, "clicked", G_CALLBACK(kbd_next), &g);
++        gtk_box_pack_end(GTK_BOX(bar), g.kbd, FALSE, FALSE, 4);
++        kbd_show(&g);
++    }
+ 
+     /* preselect: last login, else dm.conf default, else the first one */
+     char *lu = state_get("user"), *ls = state_get("session");
