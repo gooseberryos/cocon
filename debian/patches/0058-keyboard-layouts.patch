@@ -1,0 +1,753 @@
+Description: keyboard layouts: add and change them in Settings, switch in the panel
+ cocon-prefs lists the user's layouts (add with a search, remove, order)
+ and loads them with setxkbmap, at login too; before, it pointed to a tool
+ Debian does not have. X switches with Super+Space, on the lock screen
+ too. cocon-panel shows the name of the layout in use when there are
+ several; a click takes the next. A keyboard plugged in later gets the
+ user's layouts. cocon-lock shows the same names.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -1585,9 +1585,247 @@
+     return d && GDK_IS_X11_DISPLAY(d) ? gdk_x11_display_get_xdisplay(d) : NULL;
+ }
+ 
++/* ---------- keyboard layouts ----------
++ *
++ * keyboard.conf: [keyboard] layouts=us;in(mal) and their short names for
++ * the panel, labels=EN;ML. No file: the system's layout (X server) stays.
++ * setxkbmap loads them; X switches them itself (grp:win_space_toggle), on
++ * the lock screen too. The root window's _COCON_XKB_LAYOUTS, "us=EN,
++ * in(mal)=ML", names them for cocon-panel and cocon-lock. */
++#define MAX_LAYOUTS 4                /* groups of an X keymap */
++#define XKB_XML "/usr/share/X11/xkb/rules/evdev.xml"
++#define XKB_SWITCH "grp:win_space_toggle"
++
++typedef struct { char *id, *name, *tag; } Layout;   /* in(mal), Malayalam…, ml */
++
++static GPtrArray *g_known;           /* every layout, read once from XKB_XML */
++
++static void layout_free(gpointer p) {
++    Layout *l = p;
++    g_free(l->id);
++    g_free(l->name);
++    g_free(l->tag);
++    g_free(l);
++}
++
++typedef struct {
++    gboolean list, variant;          /* in layoutList, in a variant */
++    char *base, *tag, *f[3];         /* the layout; name, short, description */
++    int at;                          /* field being read, -1 none */
++} XmlCtx;
++
++static const char *xml_fields[] = { "name", "shortDescription", "description" };
++
++static void xml_start(GMarkupParseContext *c, const char *el, const char **an,
++                      const char **av, gpointer u, GError **e) {
++    (void)c; (void)an; (void)av; (void)e;
++    XmlCtx *x = u;
++    if (!strcmp(el, "layoutList")) x->list = TRUE;
++    else if (!strcmp(el, "variant")) x->variant = TRUE;
++    else if (!strcmp(el, "layout")) x->variant = FALSE;
++    x->at = -1;
++    for (int i = 0; x->list && i < 3; i++)
++        if (!strcmp(el, xml_fields[i])) x->at = i;
++}
++
++static void xml_text(GMarkupParseContext *c, const char *t, gsize n, gpointer u, GError **e) {
++    (void)c; (void)e;
++    XmlCtx *x = u;
++    if (x->at < 0) return;
++    g_free(x->f[x->at]);
++    x->f[x->at] = g_strndup(t, n);
++}
++
++static void xml_end(GMarkupParseContext *c, const char *el, gpointer u, GError **e) {
++    (void)c; (void)e;
++    XmlCtx *x = u;
++    x->at = -1;
++    if (!strcmp(el, "layoutList")) x->list = FALSE;
++    if (!x->list || strcmp(el, "configItem")) return;
++    if (!x->variant) {
++        g_free(x->base);
++        g_free(x->tag);
++        x->base = g_strdup(x->f[0]);
++        x->tag = g_strdup(x->f[1] ? x->f[1] : x->f[0]);
++    }
++    /* "custom" is a file of the administrator, usually not there */
++    if (x->f[0] && x->f[2] && x->base && strcmp(x->base, "custom")) {
++        Layout *l = g_new0(Layout, 1);
++        l->id = x->variant ? g_strdup_printf("%s(%s)", x->base, x->f[0])
++                           : g_strdup(x->f[0]);
++        l->name = g_strdup(x->f[2]);
++        l->tag = g_strdup(x->f[1] ? x->f[1] : x->tag);
++        g_ptr_array_add(g_known, l);
++    }
++    for (int i = 0; i < 3; i++) g_clear_pointer(&x->f[i], g_free);
++}
++
++static int layout_cmp(gconstpointer a, gconstpointer b) {
++    return g_utf8_collate((*(Layout **)a)->name, (*(Layout **)b)->name);
++}
++
++static void layouts_known(void) {
++    if (g_known) return;
++    g_known = g_ptr_array_new_with_free_func(layout_free);
++    char *data = NULL;
++    gsize n = 0;
++    if (!g_file_get_contents(XKB_XML, &data, &n, NULL)) return;
++    static const GMarkupParser mp = { xml_start, xml_end, xml_text, NULL, NULL };
++    XmlCtx x = { 0 };
++    GMarkupParseContext *c = g_markup_parse_context_new(&mp, 0, &x, NULL);
++    GError *e = NULL;
++    if (!g_markup_parse_context_parse(c, data, n, &e)) {
++        g_printerr("cocon-prefs: %s: %s\n", XKB_XML, e->message);
++        g_error_free(e);
++    }
++    g_markup_parse_context_free(c);
++    g_free(x.base);
++    g_free(x.tag);
++    for (int i = 0; i < 3; i++) g_free(x.f[i]);
++    g_free(data);
++    g_ptr_array_sort(g_known, layout_cmp);
++}
++
++static Layout *layout_find(const char *id) {
++    layouts_known();
++    for (guint i = 0; i < g_known->len; i++)
++        if (!strcmp(((Layout *)g_known->pdata[i])->id, id)) return g_known->pdata[i];
++    return NULL;
++}
++
++/* rules, model, layout, variant and options the X server was given */
++static char **xkb_rules(Display *d) {
++    Atom type;
++    int fmt;
++    unsigned long n = 0, left;
++    unsigned char *v = NULL;
++    char **out = g_new0(char *, 6);
++    if (XGetWindowProperty(d, DefaultRootWindow(d), XInternAtom(d, "_XKB_RULES_NAMES", False),
++                           0, 1024, False, XA_STRING, &type, &fmt, &n, &left, &v) != Success)
++        v = NULL;
++    const char *p = (char *)v, *end = p + (v ? n : 0);
++    for (int i = 0; i < 5; i++) {
++        gsize len = p < end ? strnlen(p, end - p) : 0;
++        out[i] = g_strndup(len ? p : "", len);
++        p += len + 1;
++    }
++    if (v) XFree(v);
++    return out;
++}
++
++/* the user's layouts, or NULL without a keyboard.conf */
++static char **layouts_saved(char ***labels) {
++    char *user = user_conf("keyboard.conf");
++    GKeyFile *kf = kf_open(user, SYS_DIR "/keyboard.conf");
++    char **l = g_key_file_get_string_list(kf, "keyboard", "layouts", NULL, NULL);
++    if (labels) *labels = g_key_file_get_string_list(kf, "keyboard", "labels", NULL, NULL);
++    g_key_file_free(kf);
++    g_free(user);
++    if (l && !l[0]) g_clear_pointer(&l, g_strfreev);
++    return l;
++}
++
++/* the layouts in use: the user's, else what the X server has */
++static char **layouts_now(void) {
++    char **l = layouts_saved(NULL);
++    Display *d = xdpy();
++    if (l || !d) return l;
++    char **x = xkb_rules(d), **lay = g_strsplit(x[2], ",", -1), **var = g_strsplit(x[3], ",", -1);
++    GPtrArray *a = g_ptr_array_new();
++    guint nv = g_strv_length(var);
++    for (guint i = 0; lay[i]; i++)
++        if (*lay[i])
++            g_ptr_array_add(a, i < nv && *var[i] ? g_strdup_printf("%s(%s)", lay[i], var[i])
++                                                 : g_strdup(lay[i]));
++    g_ptr_array_add(a, NULL);
++    g_strfreev(x);
++    g_strfreev(lay);
++    g_strfreev(var);
++    return (char **)g_ptr_array_free(a, FALSE);
++}
++
++/* EN, ML; the second of the same name gets a small 2 */
++static char **layouts_labels(char **l) {
++    static const char *nth[] = { "", "₂", "₃", "₄" };
++    guint n = g_strv_length(l);
++    char **out = g_new0(char *, n + 1), **raw = g_new0(char *, n + 1);
++    for (guint i = 0; i < n; i++) {
++        Layout *k = layout_find(l[i]);
++        raw[i] = k ? g_utf8_strup(k->tag, -1) : g_utf8_strup(l[i], strcspn(l[i], "("));
++        int same = 0;
++        for (guint j = 0; j < i; j++) same += !strcmp(raw[j], raw[i]);
++        out[i] = g_strconcat(raw[i], nth[MIN(same, 3)], NULL);
++    }
++    g_strfreev(raw);
++    return out;
++}
++
++/* Load them into the X server; FALSE when it does not take them */
++static gboolean layouts_apply(Display *d, char **l, char **labels) {
++    GString *lay = g_string_new(NULL), *var = g_string_new(NULL), *prop = g_string_new(NULL);
++    guint n = MIN(g_strv_length(l), MAX_LAYOUTS), nl = labels ? g_strv_length(labels) : 0;
++    for (guint i = 0; i < n; i++) {
++        gsize b = strcspn(l[i], "(");
++        g_string_append_printf(lay, "%s%.*s", i ? "," : "", (int)b, l[i]);
++        if (i) g_string_append_c(var, ',');
++        if (l[i][b]) g_string_append_len(var, l[i] + b + 1, strcspn(l[i] + b + 1, ")"));
++        g_string_append_printf(prop, "%s%s=%s", i ? "," : "", l[i],
++                               i < nl ? labels[i] : l[i]);
++    }
++    /* the system's options stay (Caps Lock as Ctrl, another switch key) */
++    char **x = xkb_rules(d), **opt = g_strsplit(x[4], ",", -1);
++    GPtrArray *a = g_ptr_array_new();
++    const char *head[] = { "setxkbmap", "-layout", lay->str, "-variant", var->str,
++                           "-option", "" };
++    for (guint i = 0; i < G_N_ELEMENTS(head); i++) g_ptr_array_add(a, (char *)head[i]);
++    for (int i = 0; opt[i]; i++)
++        if (*opt[i] && strcmp(opt[i], XKB_SWITCH)) {
++            g_ptr_array_add(a, "-option");
++            g_ptr_array_add(a, opt[i]);
++        }
++    if (n > 1) {
++        g_ptr_array_add(a, "-option");
++        g_ptr_array_add(a, XKB_SWITCH);
++    }
++    g_ptr_array_add(a, NULL);
++    /* no names meanwhile: cocon-panel would see the wrong layouts and
++     * load the saved ones again */
++    Atom names = XInternAtom(d, "_COCON_XKB_LAYOUTS", False);
++    Window root = DefaultRootWindow(d);
++    XDeleteProperty(d, root, names);
++    XSync(d, False);
++    int st = 1;
++    gboolean ok = n && g_spawn_sync(NULL, (char **)a->pdata, NULL,
++                                    G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
++                                    NULL, NULL, NULL, NULL, &st, NULL) && st == 0;
++    if (ok)
++        XChangeProperty(d, root, names, XInternAtom(d, "UTF8_STRING", False), 8,
++                        PropModeReplace, (unsigned char *)prop->str, prop->len);
++    else
++        g_printerr("cocon-prefs: setxkbmap -layout %s -variant %s failed\n", lay->str, var->str);
++    XSync(d, False);
++    g_ptr_array_free(a, TRUE);
++    g_strfreev(x);
++    g_strfreev(opt);
++    g_string_free(lay, TRUE);
++    g_string_free(var, TRUE);
++    g_string_free(prop, TRUE);
++    return ok;
++}
++
+ static void apply_input(void) {
+     Display *d = xdpy();
+     if (d) {
++        /* first: a new keymap also resets the repeat rate */
++        char **labels = NULL, **l = layouts_saved(&labels);
++        if (!l) {                   /* several in /etc/default/keyboard */
++            l = layouts_now();
++            if (g_strv_length(l) > 1) labels = layouts_labels(l);
++            else g_clear_pointer(&l, g_strfreev);
++        }
++        if (l) layouts_apply(d, l, labels);
++        g_strfreev(l);
++        g_strfreev(labels);
+         apply_pointer(d);
+         apply_keyboard(d);
+         XFlush(d);
+@@ -1656,6 +1894,240 @@
+     return h;
+ }
+ 
++static GtkWidget *g_lay_list, *g_lay_add, *g_lay_note;
++
++static void layouts_fill(void);
++
++/* Can the keymap type a Latin letter, in any of its layouts? */
++static gboolean layouts_latin(Display *d) {
++    gboolean found = FALSE;
++    XkbDescPtr kb = XkbGetMap(d, XkbKeyTypesMask | XkbKeySymsMask, XkbUseCoreKbd);
++    if (!kb) return TRUE;
++    for (int k = kb->min_key_code; k <= kb->max_key_code && !found; k++) {
++        KeySym *s = XkbKeySymsPtr(kb, k);
++        for (int i = 0; i < XkbKeyNumSyms(kb, k) && !found; i++) found = s[i] == XK_a;
++    }
++    XkbFreeKeyboard(kb, 0, True);
++    return found;
++}
++
++/* use these from now on, and at the next login */
++static void layouts_set(char **l) {
++    Display *d = xdpy();
++    if (!d) return;
++    char **labels = layouts_labels(l);
++    /* without Latin letters no such password can be typed, on the lock
++     * screen either, and shortcuts like Super+E are dead: keep one */
++    gboolean had = layouts_latin(d), ok = layouts_apply(d, l, labels);
++    gboolean latin = !ok || !had || layouts_latin(d);
++    ok = ok && latin;
++    if (ok) {
++        char *user = user_conf("keyboard.conf");
++        GKeyFile *kf = kf_open(user, NULL);
++        g_key_file_set_string_list(kf, "keyboard", "layouts", (const char *const *)l,
++                                   g_strv_length(l));
++        g_key_file_set_string_list(kf, "keyboard", "labels", (const char *const *)labels,
++                                   g_strv_length(labels));
++        kf_save(kf, user);
++        g_key_file_free(kf);
++        g_free(user);
++    } else {
++        char **old = layouts_now(), **ol = layouts_labels(old);   /* back */
++        layouts_apply(d, old, ol);
++        g_strfreev(old);
++        g_strfreev(ol);
++    }
++    apply_keyboard(d);
++    XFlush(d);
++    g_strfreev(labels);
++    layouts_fill();
++    if (!ok) gtk_label_set_text(GTK_LABEL(g_lay_note), latin
++        ? _("These layouts cannot be used together.")
++        : _("Keep one layout with Latin letters: passwords and shortcuts need it."));
++}
++
++static void on_layout_up(GtkButton *b, gpointer u) {
++    (void)b;
++    int i = GPOINTER_TO_INT(u);
++    char **l = layouts_now();
++    if (i > 0 && i < (int)g_strv_length(l)) {
++        char *t = l[i];
++        l[i] = l[i - 1];
++        l[i - 1] = t;
++        layouts_set(l);
++    }
++    g_strfreev(l);
++}
++
++static void on_layout_remove(GtkButton *b, gpointer u) {
++    (void)b;
++    int i = GPOINTER_TO_INT(u), n;
++    char **l = layouts_now();
++    n = g_strv_length(l);
++    if (n > 1 && i < n) {
++        g_free(l[i]);
++        memmove(l + i, l + i + 1, (n - i) * sizeof *l);
++        layouts_set(l);
++    }
++    g_strfreev(l);
++}
++
++/* the words typed, in any order, in the name or the code */
++static gboolean layout_match(GtkTreeModel *m, GtkTreeIter *it, gpointer u) {
++    char *name = NULL, *id = NULL;
++    gtk_tree_model_get(m, it, 0, &name, 1, &id, -1);
++    char *t = g_strconcat(name ? name : "", " ", id, NULL), *hay = g_utf8_casefold(t, -1);
++    char *q = g_utf8_casefold(gtk_entry_get_text(GTK_ENTRY(u)), -1);
++    char **w = g_strsplit(q, " ", -1);
++    gboolean ok = TRUE;
++    for (int i = 0; w[i] && ok; i++) ok = strstr(hay, w[i]) != NULL;
++    g_strfreev(w);
++    g_free(q);
++    g_free(hay);
++    g_free(t);
++    g_free(name);
++    g_free(id);
++    return ok;
++}
++
++static void on_layout_search(GtkSearchEntry *e, GtkTreeView *tv) {
++    (void)e;
++    GtkTreeModel *f = gtk_tree_view_get_model(tv);
++    gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(f));
++    GtkTreeIter it;
++    if (gtk_tree_model_get_iter_first(f, &it)) {
++        GtkTreePath *p = gtk_tree_path_new_first();
++        gtk_tree_view_set_cursor(tv, p, NULL, FALSE);
++        gtk_tree_view_scroll_to_cell(tv, p, NULL, FALSE, 0, 0);
++        gtk_tree_path_free(p);
++    }
++}
++
++static void on_layout_row(GtkTreeView *tv, GtkTreePath *p, GtkTreeViewColumn *c, gpointer u) {
++    (void)tv; (void)p; (void)c;
++    gtk_dialog_response(GTK_DIALOG(u), GTK_RESPONSE_OK);
++}
++
++static void on_layout_chosen(GtkTreeSelection *s, gpointer u) {
++    gtk_dialog_set_response_sensitive(GTK_DIALOG(u), GTK_RESPONSE_OK,
++                                      gtk_tree_selection_get_selected(s, NULL, NULL));
++}
++
++static void on_layout_add(GtkButton *b, gpointer u) {
++    (void)b; (void)u;
++    layouts_known();
++    GtkWidget *dlg = gtk_dialog_new_with_buttons(_("Add a keyboard layout"), GTK_WINDOW(g_win),
++        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT | GTK_DIALOG_USE_HEADER_BAR,
++        _("Cancel"), GTK_RESPONSE_CANCEL, _("Add"), GTK_RESPONSE_OK, NULL);
++    gtk_window_set_default_size(GTK_WINDOW(dlg), 440, 480);
++    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
++    GtkWidget *box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
++    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
++    gtk_box_set_spacing(GTK_BOX(box), 10);
++    GtkWidget *q = gtk_search_entry_new();
++    gtk_entry_set_placeholder_text(GTK_ENTRY(q), _("Language or country"));
++    gtk_entry_set_activates_default(GTK_ENTRY(q), TRUE);
++    gtk_box_pack_start(GTK_BOX(box), q, FALSE, FALSE, 0);
++
++    char **now = layouts_now();
++    GtkListStore *st = gtk_list_store_new(2, G_TYPE_STRING, G_TYPE_STRING);
++    for (guint i = 0; i < g_known->len; i++) {
++        Layout *l = g_known->pdata[i];
++        if (!list_has(now, l->id))
++            gtk_list_store_insert_with_values(st, NULL, -1, 0, l->name, 1, l->id, -1);
++    }
++    GtkTreeModel *f = gtk_tree_model_filter_new(GTK_TREE_MODEL(st), NULL);
++    gtk_tree_model_filter_set_visible_func(GTK_TREE_MODEL_FILTER(f), layout_match, q, NULL);
++    GtkWidget *tv = gtk_tree_view_new_with_model(f);
++    g_object_unref(st);
++    g_object_unref(f);
++    gtk_tree_view_set_headers_visible(GTK_TREE_VIEW(tv), FALSE);
++    gtk_tree_view_set_enable_search(GTK_TREE_VIEW(tv), FALSE);
++    GtkCellRenderer *cr = gtk_cell_renderer_text_new();
++    g_object_set(cr, "ypad", 6, "xpad", 8, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
++    gtk_tree_view_insert_column_with_attributes(GTK_TREE_VIEW(tv), -1, NULL, cr, "text", 0, NULL);
++    GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
++    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(sw), GTK_SHADOW_IN);
++    gtk_container_add(GTK_CONTAINER(sw), tv);
++    gtk_box_pack_start(GTK_BOX(box), sw, TRUE, TRUE, 0);
++    GtkTreeSelection *sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(tv));
++    gtk_dialog_set_response_sensitive(GTK_DIALOG(dlg), GTK_RESPONSE_OK, FALSE);
++    g_signal_connect(sel, "changed", G_CALLBACK(on_layout_chosen), dlg);
++    g_signal_connect(q, "changed", G_CALLBACK(on_layout_search), tv);
++    g_signal_connect(tv, "row-activated", G_CALLBACK(on_layout_row), dlg);
++    gtk_widget_show_all(dlg);
++    gtk_widget_grab_focus(q);
++
++    char *id = NULL;
++    GtkTreeIter it;
++    GtkTreeModel *m;
++    if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_OK
++        && gtk_tree_selection_get_selected(sel, &m, &it))
++        gtk_tree_model_get(m, &it, 1, &id, -1);
++    gtk_widget_destroy(dlg);
++    guint n = g_strv_length(now);
++    if (id && n < MAX_LAYOUTS) {
++        now = g_renew(char *, now, n + 2);
++        now[n] = g_strdup(id);
++        now[n + 1] = NULL;
++        layouts_set(now);
++    }
++    g_free(id);
++    g_strfreev(now);
++}
++
++static GtkWidget *layout_button(const char *icon, const char *tip, GCallback cb, int i,
++                                gboolean on) {
++    GtkWidget *b = gtk_button_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON);
++    gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
++    gtk_widget_set_tooltip_text(b, tip);
++    gtk_widget_set_sensitive(b, on);
++    g_signal_connect(b, "clicked", cb, GINT_TO_POINTER(i));
++    return b;
++}
++
++static void layouts_fill(void) {
++    GList *old = gtk_container_get_children(GTK_CONTAINER(g_lay_list));
++    g_list_free_full(old, (GDestroyNotify)gtk_widget_destroy);
++    char **l = layouts_now(), **labels = layouts_labels(l);
++    int n = g_strv_length(l);
++    for (int i = 0; i < n; i++) {
++        Layout *k = layout_find(l[i]);
++        GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
++        gtk_box_pack_start(GTK_BOX(h), layout_button("go-up-symbolic", _("Move up"),
++            G_CALLBACK(on_layout_up), i, i > 0), FALSE, FALSE, 0);
++        gtk_box_pack_start(GTK_BOX(h), layout_button("list-remove-symbolic", _("Remove"),
++            G_CALLBACK(on_layout_remove), i, n > 1), FALSE, FALSE, 0);
++        char *d = i || n == 1 ? g_strdup(labels[i])
++                              : g_strdup_printf(_("%s, used after login"), labels[i]);
++        row(g_lay_list, k ? k->name : l[i], d, h);
++        g_free(d);
++    }
++    gtk_widget_set_sensitive(g_lay_add, n < MAX_LAYOUTS && xdpy() && have("setxkbmap"));
++    gtk_label_set_text(GTK_LABEL(g_lay_note), n > 1
++        ? _("Super+Space changes the layout, or a click on its name in the panel.")
++        : _("With a second layout, Super+Space changes between them."));
++    gtk_widget_show_all(g_lay_list);
++    g_strfreev(l);
++    g_strfreev(labels);
++}
++
++static void page_layouts(GtkWidget *box) {
++    g_lay_list = section(box, _("Keyboard layouts"));
++    GtkWidget *h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
++    g_lay_note = gtk_label_new(NULL);
++    gtk_label_set_xalign(GTK_LABEL(g_lay_note), 0);
++    gtk_label_set_line_wrap(GTK_LABEL(g_lay_note), TRUE);
++    gtk_style_context_add_class(gtk_widget_get_style_context(g_lay_note), "detail");
++    g_lay_add = gtk_button_new_with_label(_("Add…"));
++    gtk_widget_set_valign(g_lay_add, GTK_ALIGN_CENTER);
++    g_signal_connect(g_lay_add, "clicked", G_CALLBACK(on_layout_add), NULL);
++    gtk_box_pack_start(GTK_BOX(h), g_lay_note, TRUE, TRUE, 0);
++    gtk_box_pack_end(GTK_BOX(h), g_lay_add, FALSE, FALSE, 0);
++    gtk_box_pack_start(GTK_BOX(box), h, FALSE, FALSE, 4);
++    layouts_fill();
++}
++
+ static void page_input(void) {
+     GtkWidget *box, *list, *w;
+     page_new("input", _("Mouse and keyboard"), &box);
+@@ -1681,6 +2153,7 @@
+         row(list, _("Natural scrolling"), _("Content follows the fingers"), w);
+     }
+ 
++    if (xdpy()) page_layouts(box);
+     list = section(box, _("Keyboard"));
+     w = scale(150, 1000, 10, lx_get(&K_K_DELAY), _("Short"), _("Long"),
+               G_CALLBACK(on_kb_scale), GINT_TO_POINTER(0));
+@@ -1688,10 +2161,6 @@
+     w = scale(5, 60, 1, 1000.0 / MAX(lx_get(&K_K_INTERVAL), 1), _("Slow"), _("Fast"),
+               G_CALLBACK(on_kb_scale), GINT_TO_POINTER(1));
+     row(list, _("Repeat speed"), NULL, w);
+-    GtkWidget *hint = gtk_label_new(_("The keyboard layout is a system setting: see trame."));
+-    gtk_label_set_xalign(GTK_LABEL(hint), 0);
+-    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "detail");
+-    gtk_box_pack_start(GTK_BOX(box), hint, FALSE, FALSE, 4);
+ }
+ 
+ /* ---------- Windows (Openbox) ---------- */
+@@ -1859,6 +2328,7 @@
+     { "key=\"W-F1\"", NULL, "Super+F1…F4", N_("Go to desktop 1 to 4") },
+     { "key=\"W-Page_Up\"", NULL, "Super+PgUp/PgDn", N_("Previous or next desktop") },
+     { "key=\"C-A-Left\"", NULL, "Ctrl+Alt+←/→", N_("Previous or next desktop") },
++    { "@setxkbmap", NULL, "Super+Space", N_("Next keyboard layout, when there are several") },
+     { "button=\"Up\"", "Desktop", "Wheel", N_("On the desktop: previous or next desktop") },
+     { "button=\"A-Up\"", "Frame", "Alt+Wheel", N_("On a window: previous or next desktop") },
+ };
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -32,6 +32,7 @@
+ #include <X11/Xlib.h>
+ #include <X11/Xatom.h>
+ #include <X11/Xutil.h>
++#include <X11/XKBlib.h>
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdint.h>
+@@ -95,6 +96,7 @@
+     GtkWidget   *dnd_img, *dot;   /* clock marks: Do Not Disturb, unseen */
+     GtkWidget   *tray;       /* tray icons (primary monitor only) */
+     GtkWidget   *st_btn;     /* status block: opens cocon-ctrl */
++    GtkWidget   *kbd, *kbd_lbl;  /* keyboard layout, with several only */
+     GtkWidget   *net_img, *bt_img, *vol_img, *bat_img, *bat_lbl;
+ } Panel;
+ 
+@@ -811,11 +813,122 @@
+ 
+ static gboolean tray_event(XEvent *e);
+ 
++/* ---------- keyboard layout ----------
++ *
++ * cocon-prefs loads the user's layouts and names them on the root window:
++ * _COCON_XKB_LAYOUTS "us=EN,in(mal)=ML". With several, the panel shows the
++ * name of the one in use, a click takes the next; X itself switches with
++ * Super+Space. Only X events, nothing is polled. */
++static Atom A_XKB_NAMES;
++static int g_xkb_event = -1;
++static guint g_kbd_id;
++static int g_kbd_n, g_kbd_group;     /* layouts, the one in use */
++static char g_kbd_name[16];
++static gboolean g_kbd_ok;            /* the server had the user's layouts */
++
++/* Is LAYOUT ("in(mal)") the one of group G in an XKB symbols name,
++ * "pc+us+in(mal):2+inet(evdev)+..."? */
++static int xkb_sym_has(const char *sym, const char *layout, size_t n, int g) {
++    for (const char *p = sym; p; p = strchr(p, '+')) {
++        if (*p == '+') p++;
++        if (strncmp(p, layout, n)) continue;
++        const char *e = p + n;
++        if (g == 0 ? !*e || *e == '+' || !strncmp(e, ":1", 2)
++                   : *e == ':' && atoi(e + 1) == g + 1)
++            return 1;
++    }
++    return 0;
++}
++
++static void kbd_show(void) {
++    for (int i = 0; i < g_npanels; i++) {
++        Panel *p = &g_panels[i];
++        if (!p->kbd) continue;
++        gtk_label_set_text(GTK_LABEL(p->kbd_lbl), g_kbd_name);
++        gtk_widget_set_visible(p->kbd, g_kbd_n > 1);
++    }
++}
++
++static gboolean kbd_sync(gpointer u) {
++    (void)u;
++    g_kbd_id = 0;
++    g_kbd_n = 0;
++    g_kbd_name[0] = 0;
++    unsigned long len = 0;
++    char *names = (char *)xprop(g_root, A_XKB_NAMES, A_UTF8, &len);
++    XkbStateRec st;
++    if (names && *names && XkbGetState(g_xdpy, XkbUseCoreKbd, &st) == Success) {
++        char *sym = NULL;
++        XkbDescPtr kb = XkbAllocKeyboard();
++        if (kb && XkbGetNames(g_xdpy, XkbSymbolsNameMask, kb) == Success && kb->names
++            && kb->names->symbols)
++            sym = XGetAtomName(g_xdpy, kb->names->symbols);
++        if (kb) XkbFreeKeyboard(kb, 0, True);
++        char **l = g_strsplit(names, ",", -1);
++        gboolean ok = sym != NULL;
++        for (int i = 0; l[i]; i++) {
++            char *eq = strchr(l[i], '=');
++            if (!eq) continue;
++            if (ok) ok = xkb_sym_has(sym, l[i], eq - l[i], i);
++            if (i == st.group) g_strlcpy(g_kbd_name, eq + 1, sizeof g_kbd_name);
++            g_kbd_n++;
++        }
++        g_strfreev(l);
++        if (sym) XFree(sym);
++        g_kbd_group = st.group;
++        /* a keyboard plugged in later brings the system's layout: load the
++         * user's again, once (g_kbd_ok) */
++        if (!ok && g_kbd_ok) {
++            DBG("keyboard: another keymap, loading the user's layouts\n");
++            g_spawn_command_line_async("cocon-prefs --apply", NULL);
++        }
++        g_kbd_ok = ok;
++        DBG("keyboard: %s (%d of %d)\n", g_kbd_name, g_kbd_group + 1, g_kbd_n);
++    }
++    if (names) XFree(names);
++    kbd_show();
++    return G_SOURCE_REMOVE;
++}
++
++static void kbd_later(void) {
++    if (!g_kbd_id)
++        g_kbd_id = g_idle_add(kbd_sync, NULL);
++}
++
++static void on_kbd_clicked(GtkButton *b, gpointer u) {
++    (void)b; (void)u;
++    if (g_kbd_n < 2) return;
++    XkbLockGroup(g_xdpy, XkbUseCoreKbd, (g_kbd_group + 1) % g_kbd_n);
++    XFlush(g_xdpy);
++}
++
++static void kbd_start(void) {
++    int op, err, maj = XkbMajorVersion, min = XkbMinorVersion;
++    A_XKB_NAMES = xa("_COCON_XKB_LAYOUTS");
++    if (!XkbQueryExtension(g_xdpy, &op, &g_xkb_event, &err, &maj, &min)) {
++        g_xkb_event = -1;
++        return;
++    }
++    /* added to what GDK asks for on this connection */
++    XkbSelectEventDetails(g_xdpy, XkbUseCoreKbd, XkbStateNotify,
++                          XkbGroupStateMask, XkbGroupStateMask);
++    XkbSelectEvents(g_xdpy, XkbUseCoreKbd, XkbNewKeyboardNotifyMask, XkbNewKeyboardNotifyMask);
++    kbd_later();
++}
++
++
+ static GdkFilterReturn xfilter(GdkXEvent *xev, GdkEvent *ev, gpointer u) {
+     (void)ev; (void)u;
+     XEvent *e = (XEvent *)xev;
+     if (tray_event(e))
+         return GDK_FILTER_REMOVE;
++    if (g_xkb_event >= 0 && e->type == g_xkb_event) {
++        int k = ((XkbEvent *)e)->any.xkb_type;
++        if (k == XkbNewKeyboardNotify
++            || (k == XkbStateNotify && ((XkbEvent *)e)->state.changed & XkbGroupStateMask))
++            kbd_later();
++        return GDK_FILTER_CONTINUE;
++    }
+     if (e->type != PropertyNotify)
+         return GDK_FILTER_CONTINUE;
+     Window w = e->xproperty.window;
+@@ -823,6 +936,8 @@
+     if (w == g_root) {
+         if (a == A_CLIENT_LIST || a == A_CUR_DESK || a == A_NUM_DESKS)
+             sync_later();
++        else if (a == A_XKB_NAMES)
++            kbd_later();
+         else if (a == A_ACTIVE) {
+             read_active();
+             for (GList *l = g_tasks; l; l = l->next)
+@@ -3735,6 +3850,18 @@
+     gtk_widget_set_margin_end(p->tray, 6);
+     gtk_widget_set_no_show_all(p->tray, TRUE);
+     gtk_box_pack_start(GTK_BOX(end), p->tray, FALSE, FALSE, 0);
++    p->kbd = gtk_button_new();
++    gtk_button_set_relief(GTK_BUTTON(p->kbd), GTK_RELIEF_NONE);
++    gtk_widget_set_can_focus(p->kbd, FALSE);
++    gtk_widget_set_tooltip_text(p->kbd, _("Keyboard layout (Super+Space)"));
++    gtk_style_context_add_class(gtk_widget_get_style_context(p->kbd), "kbd");
++    p->kbd_lbl = gtk_label_new(g_kbd_name);
++    gtk_widget_show(p->kbd_lbl);
++    gtk_container_add(GTK_CONTAINER(p->kbd), p->kbd_lbl);
++    g_signal_connect(p->kbd, "clicked", G_CALLBACK(on_kbd_clicked), NULL);
++    gtk_widget_set_no_show_all(p->kbd, TRUE);
++    gtk_widget_set_visible(p->kbd, g_kbd_n > 1);
++    gtk_box_pack_start(GTK_BOX(end), p->kbd, FALSE, FALSE, 0);
+     gtk_box_pack_start(GTK_BOX(end),
+         status_build(p), FALSE, FALSE, 0);
+     if (g_cfg.clock_right)
+@@ -4001,6 +4128,7 @@
+                      G_CALLBACK(on_monitors_changed), NULL);
+     lxpanel_stop();
+     panels_rebuild(NULL);
++    kbd_start();
+     status_start();
+     notif_start(app);
+     sni_start(app);
+--- a/lock/src/cocon-lock.c
++++ b/lock/src/cocon-lock.c
+@@ -105,7 +105,7 @@
+ static int h12;                 /* 12-hour clock, as the panel shows it */
+ static const char *date_fmt = "%A %-d %B";
+ static int xkb_event = -1;
+-static char layout[8];          /* "US" when several layouts, else "" */
++static char layout[16];         /* "US" when several layouts, else "" */
+ static int shake_dx;            /* field offset while it shakes */
+ static int caret_on = 1;
+ static long long next_blink;    /* ms, CLOCK_MONOTONIC */
+@@ -698,6 +698,26 @@
+         snprintf(out, n, "%s", codes[group]);
+ }
+ 
++/* The name cocon-prefs gave to group G ("ML" for in(mal)), as the panel
++ * shows it, from the root window: "us=EN,in(mal)=ML" */
++static void layout_name(int g, char *out, size_t n) {
++    Atom type;
++    int fmt;
++    unsigned long len = 0, left;
++    unsigned char *v = NULL;
++    if (XGetWindowProperty(dpy, DefaultRootWindow(dpy),
++                           XInternAtom(dpy, "_COCON_XKB_LAYOUTS", False), 0, 256, False,
++                           XInternAtom(dpy, "UTF8_STRING", False), &type, &fmt, &len,
++                           &left, &v) != Success || !v)
++        return;
++    char *save = NULL, *t = strtok_r((char *)v, ",", &save);
++    while (t && g-- > 0)
++        t = strtok_r(NULL, ",", &save);
++    if (t && (t = strchr(t, '=')))
++        snprintf(out, n, "%s", t + 1);
++    XFree(v);
++}
++
+ /* The layout shown at the top right, from the server's keymap */
+ static void layout_update(void) {
+     layout[0] = 0;
+@@ -712,6 +732,8 @@
+         char *sym = XGetAtomName(dpy, kb->names->symbols);
+         if (sym) {
+             layout_parse(sym, st.group, layout, sizeof layout);
++            if (*layout)
++                layout_name(st.group, layout, sizeof layout);
+             XFree(sym);
+         }
+     }

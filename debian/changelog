@@ -1,3 +1,11 @@
+cocon (0~hg20261215.r259-19) unstable; urgency=medium
+
+  * New patch 0058: keyboard layouts in Settings (add, remove, order), kept
+    per user. Super+Space changes between them; the panel shows the one in
+    use when there are several.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Sun, 27 Dec 2026 21:30:00 +0530
+
 cocon (0~hg20261215.r259-18) unstable; urgency=medium
 
   * New patch 0056: Restart and Shut Down while updates are being installed
