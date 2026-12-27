@@ -1,0 +1,174 @@
+Description: cocon-panel: a desktop switcher with dots
+ When the desktop changes, one dot per desktop, the current one a pill,
+ shows for 0.9 s at the bottom centre of the primary monitor. It is above
+ the overview (cocon-dash) and full-screen windows, takes no clicks and no
+ focus, and exists only while it is shown.
+Author: Niyas C <contact.opensourcefeed@gmail.com>
+Forwarded: no
+Last-Update: 2026-12-27
+---
+--- a/panel/CHANGELOG.md
++++ b/panel/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased (2026-11-20)
+ 
++- Desktop switcher: when the desktop changes, one dot per desktop shows
++  for a moment at the bottom centre, above the overview too. Openbox's
++  own pop-up can go: `popupTime` 0 in its `rc.xml`.
+ - Clock: follows a change of time zone (`/etc/localtime`) at the next
+   tick, no restart. Not when the session has `TZ` set.
+ - A click that opens something (quick settings, calendar, power dialog,
+--- a/panel/README.md
++++ b/panel/README.md
+@@ -66,6 +66,10 @@
+ - **Desktops**: one dot per desktop, current one filled, click to switch,
+   scroll anywhere on the start zone to switch. Hidden when there is only
+   one desktop.
++- **Desktop switcher**: when the desktop changes, whatever changed it, the
++  same dots show for 0.9 s at the bottom centre of the primary monitor,
++  above the overview and full-screen windows. Clicks go through. Set
++  Openbox's `popupTime` to 0, else its own pop-up shows as well.
+ - **Windows** of the current desktop (EWMH `_NET_CLIENT_LIST`, skipping
+   `_NET_WM_STATE_SKIP_TASKBAR`, docks and desktops):
+   - icon (`_NET_WM_ICON`, else the `.desktop` icon from `WM_CLASS`) + title,
+--- a/panel/src/cocon-panel.c
++++ b/panel/src/cocon-panel.c
+@@ -654,8 +654,8 @@
+  * Activities button, the current one a wider pill. The dots are not
+  * buttons: a click anywhere on the button opens the overview, where the
+  * desktops are switched (scrolling over it switches too). */
+-static void desks_fill(Panel *p) {
+-    GList *kids = gtk_container_get_children(GTK_CONTAINER(p->desks));
++static void dots_fill(GtkWidget *box) {
++    GList *kids = gtk_container_get_children(GTK_CONTAINER(box));
+     for (GList *l = kids; l; l = l->next)
+         gtk_widget_destroy(l->data);
+     g_list_free(kids);
+@@ -666,9 +666,71 @@
+         GtkStyleContext *c = gtk_widget_get_style_context(dot);
+         gtk_style_context_add_class(c, "desk");
+         if (d == g_cur_desk || n == 1) gtk_style_context_add_class(c, "current");
+-        gtk_box_pack_start(GTK_BOX(p->desks), dot, FALSE, FALSE, 0);
++        gtk_box_pack_start(GTK_BOX(box), dot, FALSE, FALSE, 0);
+     }
+-    gtk_widget_show_all(p->desks);
++    gtk_widget_show_all(box);
++}
++
++/* Desktop switcher: the same dots, larger, at the bottom centre for a
++ * moment when the desktop changes. Above everything, the overview too
++ * (override-redirect); clicks go through it. The window only exists while
++ * it is shown; picom fades it. A tooltip for picom: no shadow or corners
++ * of its own around the ARGB window. */
++#define SWITCHER_MS 900
++static GtkWidget *g_switcher, *g_switcher_dots;
++static guint      g_switcher_id;
++
++static void round_window(GtkWidget *w);
++
++static gboolean switcher_hide(gpointer u) {
++    (void)u;
++    g_switcher_id = 0;
++    gtk_widget_destroy(g_switcher);
++    g_switcher = g_switcher_dots = NULL;
++    return G_SOURCE_REMOVE;
++}
++
++static void switcher_show(void) {
++    if (!g_switcher) {
++        GdkScreen *s = gdk_screen_get_default();
++        GdkVisual *argb = gdk_screen_is_composited(s) ? gdk_screen_get_rgba_visual(s) : NULL;
++        g_switcher = gtk_window_new(GTK_WINDOW_POPUP);
++        gtk_widget_set_name(g_switcher, "cocon-switcher");
++        gtk_window_set_title(GTK_WINDOW(g_switcher), "Cocon Desktop Switcher");
++        gtk_window_set_type_hint(GTK_WINDOW(g_switcher), GDK_WINDOW_TYPE_HINT_TOOLTIP);
++        gtk_window_set_accept_focus(GTK_WINDOW(g_switcher), FALSE);
++        if (argb) gtk_widget_set_visual(g_switcher, argb);
++        else round_window(g_switcher);
++        g_switcher_dots = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
++        gtk_style_context_add_class(gtk_widget_get_style_context(g_switcher_dots), "dots");
++        gtk_container_add(GTK_CONTAINER(g_switcher), g_switcher_dots);
++    }
++    dots_fill(g_switcher_dots);
++
++    GdkDisplay *d = gdk_display_get_default();
++    GdkMonitor *m = gdk_display_get_primary_monitor(d);
++    if (!m) m = gdk_display_get_monitor(d, 0);
++    /* the middle of the monitor, not of the work area: that one moves
++     * when the dock hides */
++    GdkRectangle geo = { 0, 0, 1024, 768 }, wa = geo;
++    if (m) {
++        gdk_monitor_get_geometry(m, &geo);
++        gdk_monitor_get_workarea(m, &wa);
++    }
++    GtkRequisition sz;
++    gtk_widget_get_preferred_size(g_switcher, NULL, &sz);
++    gtk_window_move(GTK_WINDOW(g_switcher), geo.x + (geo.width - sz.width) / 2,
++                    wa.y + wa.height - sz.height - 56);
++    gtk_widget_show(g_switcher);
++    /* on the X window, after each show: GTK loses a shape set before */
++    GdkWindow *win = gtk_widget_get_window(g_switcher);
++    cairo_region_t *none = cairo_region_create();
++    gdk_window_input_shape_combine_region(win, none, 0, 0);
++    cairo_region_destroy(none);
++    gdk_window_raise(win);
++
++    if (g_switcher_id) g_source_remove(g_switcher_id);
++    g_switcher_id = g_timeout_add(SWITCHER_MS, switcher_hide, NULL);
+ }
+ 
+ /* (re)build every panel's window list from g_tasks */
+@@ -676,7 +738,7 @@
+     for (GList *l = g_tasks; l; l = l->next)
+         task_unbutton(l->data);
+     for (int p = 0; p < g_npanels; p++) {
+-        desks_fill(&g_panels[p]);
++        dots_fill(g_panels[p].desks);
+         for (GList *l = g_tasks; l; l = l->next) {
+             Task *t = l->data;
+             if (task_shown(t)) task_button(t, p);
+@@ -698,7 +760,12 @@
+     (void)u;
+     g_sync_id = 0;
+     if (!xcard(g_root, A_NUM_DESKS, &g_ndesks)) g_ndesks = 1;
+-    if (!xcard(g_root, A_CUR_DESK, &g_cur_desk)) g_cur_desk = 0;
++    static gboolean known = FALSE;      /* not at the start of the panel */
++    unsigned long before = g_cur_desk;
++    gboolean got = xcard(g_root, A_CUR_DESK, &g_cur_desk);
++    if (!got) g_cur_desk = 0;
++    if (known && got && g_cur_desk != before && g_ndesks > 1) switcher_show();
++    known = got;
+     read_active();
+ 
+     unsigned long n = 0;
+@@ -3784,12 +3851,16 @@
+         "#cocon-notif label { color: rgb(%d,%d,%d); }"
+         "#cocon-panel-cal .hist-item { background: rgba(%d,%d,%d,0.06); border-radius: 8px; }"
+         "#cocon-panel-cal .hist-item:hover { background: rgba(%d,%d,%d,0.10); }"
+-        "#cocon-notif.critical { border-left: 4px solid #e01b24; }",
++        "#cocon-notif.critical { border-left: 4px solid #e01b24; }"
++        "#cocon-switcher .dots { background: rgb(%d,%d,%d); border: 1px solid rgba(%d,%d,%d,0.18); }"
++        "#cocon-switcher .desk { background: rgba(%d,%d,%d,0.35); }"
++        "#cocon-switcher .desk.current { background: rgb(%d,%d,%d); min-width: 40px; }",
+         br, bgg, bb, r, g, b, r, g, b, r, g, b, r, g, b, ar, ag, ab,
+         r, g, b, ar, ag, ab,
+         br, bgg, bb, r, g, b, g_radius,
+         ar, ag, ab, r, g, b,
+-        br, bgg, bb, r, g, b, g_radius, r, g, b, r, g, b, r, g, b);
++        br, bgg, bb, r, g, b, g_radius, r, g, b, r, g, b, r, g, b,
++        br, bgg, bb, r, g, b, r, g, b, ar, ag, ab);
+     gtk_css_provider_load_from_data(g_theme_css, css, -1, NULL);
+     g_free(css);
+     flat_reload();
+@@ -3811,6 +3882,10 @@
+         "#cocon-panel button.activities { padding: 0 8px; border-radius: 99px; }"
+         "#cocon-panel .desks .desk { min-width: 8px; min-height: 8px; padding: 0;"
+         " margin: 0 3px; border-radius: 99px; }"
++        "#cocon-switcher { background: none; }"
++        "#cocon-switcher .dots { padding: 14px 16px; border-radius: 99px; }"
++        "#cocon-switcher .desk { min-width: 12px; min-height: 12px; padding: 0;"
++        " margin: 0 6px; border-radius: 99px; }"
+         "#cocon-panel button.clock { padding: 0 12px; }"
+         "#cocon-panel button.clock.right { padding: 0 8px; }"
+         "#cocon-panel button.status { padding: 0 10px; }"
