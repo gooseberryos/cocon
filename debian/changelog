@@ -1,3 +1,10 @@
+cocon (0~hg20261215.r259-22) unstable; urgency=high
+
+  * New patch 0061: the screen is locked before every suspend. A closed lid
+    suspended the computer without locking it: only the power dialog did.
+
+ -- Niyas C <contact.opensourcefeed@gmail.com>  Fri, 01 Jan 2027 15:51:40 +0530
+
 cocon (0~hg20261215.r259-21) unstable; urgency=medium
 
   * New patch 0060: a maximized window with its own header bar (Firefox,

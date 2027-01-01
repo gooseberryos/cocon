@@ -1,0 +1,338 @@
+Description: lock before every suspend
+ Only the power dialog locked the screen before a suspend: a closed lid, or
+ a suspend asked from a terminal, left the session open to whoever woke
+ the computer. cocon-lock-watch now holds a logind "delay" lock, so logind
+ waits for cocon-lock before it suspends. "Lock before suspend" in the
+ preferences turns all of it off.
+Author: Niyas C <2451833+niyasc@users.noreply.github.com>
+Forwarded: no
+Last-Update: 2027-01-01
+---
+--- a/lock/src/Makefile
++++ b/lock/src/Makefile
+@@ -16,7 +16,7 @@
+ LOCALEDIR ?= $(PREFIX)/share/locale
+ CFLAGS  += -DGETTEXT_PACKAGE=\"$(GETTEXT_PACKAGE)\" -DLOCALEDIR=\"$(LOCALEDIR)\"
+ 
+-WLIBS   := $(shell pkg-config --libs x11 xext xscrnsaver)
++WLIBS   := $(shell pkg-config --libs x11 xext xscrnsaver libsystemd)
+ SYSCONFDIR ?= /etc
+ 
+ all: cocon-lock cocon-lock-watch
+--- a/lock/src/cocon-lock-watch.c
++++ b/lock/src/cocon-lock-watch.c
+@@ -9,6 +9,9 @@
+  * The file is followed with inotify, so a change from cocon-prefs (or a
+  * text editor) applies at once. One watcher per display.
+  *
++ * Debian: it locks before every suspend, also the one of a closed lid:
++ * logind waits for the lock we hold ("delay").
++ *
+  * Not setuid: it only runs cocon-lock, which is.
+  *
+  * Usage: cocon-lock-watch [--help]
+@@ -21,6 +24,7 @@
+ 
+ #define _GNU_SOURCE
+ #include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
+ #include <poll.h>
+ #include <signal.h>
+@@ -30,8 +34,10 @@
+ #include <sys/inotify.h>
+ #include <sys/stat.h>
+ #include <sys/wait.h>
++#include <time.h>
+ #include <unistd.h>
+ 
++#include <systemd/sd-bus.h>
+ #include <X11/Xlib.h>
+ #include <X11/extensions/dpms.h>
+ #include <X11/extensions/scrnsaver.h>
+@@ -41,10 +47,12 @@
+ /* Built-in defaults: the screen turns off and the session locks together */
+ #define DEF_SCREEN_OFF 10
+ #define DEF_LOCK_IDLE  10
++#define LOCK_WAIT_MS 4000   /* logind itself waits 5 s */
+ 
+ static struct {
+     int screen_off;     /* minutes, 0 = never */
+     int lock_idle;      /* minutes, 0 = never */
++    int lock_suspend;   /* lock before a suspend */
+ } conf;
+ 
+ static Display *dpy;
+@@ -52,6 +60,7 @@
+ static int has_dpms;
+ static char conf_dir[PATH_MAX];
+ static volatile sig_atomic_t lock_pid;
++static volatile sig_atomic_t locked;    /* cocon-lock says so (SIGUSR1) */
+ static int debug;
+ 
+ #define DBG(...) do { if (debug) fprintf(stderr, "cocon-lock-watch: " __VA_ARGS__); } while (0)
+@@ -66,6 +75,17 @@
+     errno = saved;
+ }
+ 
++static void on_locked(int sig) {
++    (void)sig;
++    locked = 1;
++}
++
++static long long clock_ms(clockid_t c) {
++    struct timespec t;
++    clock_gettime(c, &t);
++    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
++}
++
+ static char *trim(char *s) {
+     while (*s == ' ' || *s == '\t')
+         s++;
+@@ -84,7 +104,7 @@
+     return (int)n;
+ }
+ 
+-/* Small INI reader: [screen] off=N, [lock] idle=N. Unknown keys and
++/* Small INI reader: [screen] off=N, [lock] idle=N suspend=BOOL. Unknown keys and
+  * sections are left alone (prefs keeps them, other tools may add some). */
+ static int read_conf(const char *path) {
+     FILE *f = fopen(path, "r");
+@@ -112,6 +132,8 @@
+             conf.screen_off = minutes(v, DEF_SCREEN_OFF);
+         else if (!strcmp(sect, "lock") && !strcmp(k, "idle"))
+             conf.lock_idle = minutes(v, DEF_LOCK_IDLE);
++        else if (!strcmp(sect, "lock") && !strcmp(k, "suspend"))
++            conf.lock_suspend = strcmp(v, "false") && strcmp(v, "0");
+     }
+     fclose(f);
+     return 1;
+@@ -120,6 +142,7 @@
+ static void load_conf(void) {
+     conf.screen_off = DEF_SCREEN_OFF;
+     conf.lock_idle = DEF_LOCK_IDLE;
++    conf.lock_suspend = 1;
+     char path[PATH_MAX + 16];
+     snprintf(path, sizeof path, "%s/" CONF_NAME, conf_dir);
+     if (!read_conf(path))
+@@ -154,7 +177,10 @@
+     pid_t p = fork();
+     if (p == 0) {
+         close(ConnectionNumber(dpy));
+-        execlp("cocon-lock", "cocon-lock", NULL);
++        char me[16];
++        snprintf(me, sizeof me, "%d", (int)getppid());
++        /* its command runs once the screen is locked */
++        execlp("cocon-lock", "cocon-lock", "kill", "-USR1", me, NULL);
+         fprintf(stderr, "cocon-lock-watch: cannot run cocon-lock\n");
+         _exit(127);
+     }
+@@ -163,6 +189,60 @@
+     DBG("idle: cocon-lock started (pid %d)\n", (int)p);
+ }
+ 
++/* ---------- lock before a suspend ---------- */
++
++static sd_bus *bus;
++static int delay_fd = -1;       /* while open, logind waits for us */
++static long long lock_until;    /* ms: then let it suspend anyway */
++
++static void delay_take(void) {
++    sd_bus_message *r = NULL;
++    int fd;
++    if (!bus || delay_fd >= 0) return;
++    if (sd_bus_call_method(bus, "org.freedesktop.login1", "/org/freedesktop/login1",
++            "org.freedesktop.login1.Manager", "Inhibit", NULL, &r, "ssss",
++            "sleep", "Cocon", "Lock the screen", "delay") >= 0
++        && sd_bus_message_read(r, "h", &fd) >= 0)
++        delay_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
++    sd_bus_message_unref(r);
++    DBG("waiting for suspends: %s\n", delay_fd >= 0 ? "yes" : "no");
++}
++
++static void delay_drop(void) {
++    if (delay_fd >= 0) close(delay_fd);
++    delay_fd = -1;
++    lock_until = 0;
++}
++
++static int on_sleep(sd_bus_message *m, void *u, sd_bus_error *e) {
++    (void)u; (void)e;
++    int start = 0;
++    if (sd_bus_message_read(m, "b", &start) < 0) return 0;
++    DBG("suspend %s\n", start ? "starts" : "ends");
++    if (!start)
++        delay_take();
++    else if (!conf.lock_suspend)
++        delay_drop();
++    else {
++        lock_until = clock_ms(CLOCK_MONOTONIC) + LOCK_WAIT_MS;
++        if (!lock_pid) {
++            locked = 0;
++            run_lock();
++        }
++    }
++    return 0;
++}
++
++static void bus_open(void) {
++    if (sd_bus_open_system(&bus) < 0) {     /* no systemd: nothing to wait for */
++        bus = NULL;
++        return;
++    }
++    sd_bus_match_signal(bus, NULL, "org.freedesktop.login1", "/org/freedesktop/login1",
++        "org.freedesktop.login1.Manager", "PrepareForSleep", on_sleep, NULL);
++    delay_take();
++}
++
+ /* One watcher per display: owner of the _COCON_LOCK_WATCH selection. */
+ static int claim_display(void) {
+     Atom sel = XInternAtom(dpy, "_COCON_LOCK_WATCH", False);
+@@ -208,7 +288,8 @@
+         printf("Usage: cocon-lock-watch\n"
+                "Turn the screen off and lock the X session after some idle\n"
+                "time, as set in ~/.config/cocon/lock.conf:\n"
+-               "  [screen] off=MINUTES   [lock] idle=MINUTES   (0 = never)\n");
++               "  [screen] off=MINUTES   [lock] idle=MINUTES   (0 = never)\n"
++               "  [lock] suspend=true    lock before every suspend\n");
+         return strcmp(argv[1], "--help") && strcmp(argv[1], "-h");
+     }
+     debug = getenv("COCON_LOCK_DEBUG") != NULL;
+@@ -244,16 +325,32 @@
+     sa.sa_handler = on_child;
+     sa.sa_flags = SA_NOCLDSTOP;     /* no SA_RESTART: poll() wakes up */
+     sigaction(SIGCHLD, &sa, NULL);
++    sa.sa_handler = on_locked;
++    sigaction(SIGUSR1, &sa, NULL);
+ 
+     load_conf();
+     apply();
+     int ifd = watch_conf();
++    bus_open();
+ 
+-    struct pollfd pfd[2] = {
++    struct pollfd pfd[3] = {
+         { ConnectionNumber(dpy), POLLIN, 0 },
+-        { ifd, POLLIN, 0 },
++        { ifd, POLLIN, 0 },             /* poll() skips a negative one */
++        { bus ? sd_bus_get_fd(bus) : -1, POLLIN, 0 },
+     };
+     for (;;) {
++        int r = 0;
++        while (bus && (r = sd_bus_process(bus, NULL)) > 0);
++        if (r < 0) {                    /* the bus is gone */
++            delay_drop();
++            sd_bus_unref(bus);
++            bus = NULL;
++            pfd[2].fd = -1;
++        }
++        /* locked, already locked before (cocon-lock has left), or too slow */
++        if (lock_until && (locked || !lock_pid
++                || clock_ms(CLOCK_MONOTONIC) >= lock_until))
++            delay_drop();
+         while (XPending(dpy)) {
+             XEvent ev;
+             XNextEvent(dpy, &ev);
+@@ -265,9 +362,12 @@
+                     run_lock();
+             }
+         }
+-        if (poll(pfd, ifd >= 0 ? 2 : 1, -1) < 0 && errno != EINTR)
+-            break;
+-        if (ifd >= 0 && (pfd[1].revents & POLLIN) && conf_changed(ifd)) {
++        XFlush(dpy);
++        if (poll(pfd, 3, lock_until ? 100 : -1) < 0) {
++            if (errno != EINTR) break;
++            continue;                   /* no revents */
++        }
++        if ((pfd[1].revents & POLLIN) && conf_changed(ifd)) {
+             load_conf();
+             apply();
+         }
+--- a/prefs/src/cocon-prefs.c
++++ b/prefs/src/cocon-prefs.c
+@@ -863,7 +863,7 @@
+     row(list, _("Lock the session after"),
+         _("Minutes without input, 0 = never. Your windows stay open, "
+           "your password unlocks"), key_spin(&K_L_IDLE, 0, 120, 1));
+-    row(list, _("Lock before suspend"), _("From the logout dialog"),
++    row(list, _("Lock before suspend"), _("Also when the lid is closed"),
+         key_switch(&K_L_SUSPEND));
+     row(list, _("Lock now"), _("Also with Super+L"),
+         run_button(_("Lock"), "cocon-lock"));
+--- a/prefs/po/de.po
++++ b/prefs/po/de.po
+@@ -343,8 +343,8 @@
+ msgstr "Vor dem Bereitschaftsmodus sperren"
+ 
+ #: ../src/cocon-prefs.c:784
+-msgid "From the logout dialog"
+-msgstr "Über den Abmeldedialog"
++msgid "Also when the lid is closed"
++msgstr "Auch beim Zuklappen"
+ 
+ #: ../src/cocon-prefs.c:786
+ msgid "Lock now"
+--- a/prefs/po/es.po
++++ b/prefs/po/es.po
+@@ -342,8 +342,8 @@
+ msgstr "Bloquear antes de suspender"
+ 
+ #: ../src/cocon-prefs.c:784
+-msgid "From the logout dialog"
+-msgstr "Desde el diálogo de cierre de sesión"
++msgid "Also when the lid is closed"
++msgstr "También al cerrar la tapa"
+ 
+ #: ../src/cocon-prefs.c:786
+ msgid "Lock now"
+--- a/prefs/po/fr.po
++++ b/prefs/po/fr.po
+@@ -340,8 +340,8 @@
+ msgstr "Verrouiller avant la mise en veille"
+ 
+ #: ../src/cocon-prefs.c:784
+-msgid "From the logout dialog"
+-msgstr "Depuis le dialogue de déconnexion"
++msgid "Also when the lid is closed"
++msgstr "Aussi à la fermeture de l'écran"
+ 
+ #: ../src/cocon-prefs.c:786
+ msgid "Lock now"
+--- a/prefs/po/ko.po
++++ b/prefs/po/ko.po
+@@ -338,8 +338,8 @@
+ msgstr "절전 전에 잠그기"
+ 
+ #: ../src/cocon-prefs.c:784
+-msgid "From the logout dialog"
+-msgstr "로그아웃 창에서 절전할 때"
++msgid "Also when the lid is closed"
++msgstr "덮개를 닫을 때도 적용"
+ 
+ #: ../src/cocon-prefs.c:786
+ msgid "Lock now"
+--- a/prefs/po/tr.po
++++ b/prefs/po/tr.po
+@@ -340,8 +340,8 @@
+ msgstr "Askıya almadan önce kilitle"
+ 
+ #: ../src/cocon-prefs.c:788
+-msgid "From the logout dialog"
+-msgstr "Çıkış menüsünde seçilirse"
++msgid "Also when the lid is closed"
++msgstr "Kapak kapatıldığında da"
+ 
+ #: ../src/cocon-prefs.c:790
+ msgid "Lock now"
+--- a/prefs/po/zh_CN.po
++++ b/prefs/po/zh_CN.po
+@@ -336,7 +336,7 @@
+ msgstr ""
+ 
+ #: ../src/cocon-prefs.c:784
+-msgid "From the logout dialog"
++msgid "Also when the lid is closed"
+ msgstr ""
+ 
+ #: ../src/cocon-prefs.c:786

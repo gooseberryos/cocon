@@ -53,3 +53,4 @@
 0058-keyboard-layouts.patch
 0059-login-screen-keyboard-layouts.patch
 0060-snap-maximized-header-bar-windows.patch
+0061-lock-before-every-suspend.patch
